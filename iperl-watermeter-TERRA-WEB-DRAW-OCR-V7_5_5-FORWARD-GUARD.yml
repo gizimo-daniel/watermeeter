@@ -1,0 +1,7419 @@
+services:
+  iperl-watermeter:
+    image: python:3.11-slim
+    container_name: iperl-watermeter
+    restart: unless-stopped
+    ports:
+    - 5001:5001
+    healthcheck:
+      test:
+      - CMD-SHELL
+      - python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5001/api/status', timeout=5).status
+        == 200 else 1)"
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 300s
+    environment:
+      TZ: Europe/Berlin
+      CAMERA_SOURCE: ''
+      IMAGE_ROTATION: 90L
+      MQTT_HOST: 192.168.1.3
+      MQTT_PORT: '1884'
+      MQTT_USERNAME: admin
+      MQTT_PASSWORD: ''
+      MQTT_TOPIC: iperl/watermeter/value
+      MQTT_STATUS_TOPIC: iperl/watermeter/status
+      INTERVAL_SECONDS: '60'
+      MAX_JUMP_LITERS: '500'
+      OPENAI_API_KEY: ''
+      OPENAI_MODEL: gpt-5.6-terra
+      OCR_REPO_REF: main
+      OPENAI_FALLBACK_ENABLED: 'false'
+      OPENAI_DAILY_LIMIT: '20'
+      AUTO_CALIBRATION_ENABLED: 'true'
+      AUTO_CALIBRATION_CONFIRMATIONS: '3'
+      PYTHONUNBUFFERED: '1'
+      FORWARD_CONFIRMATIONS: '2'
+      FORWARD_CONFIRM_MIN_SECONDS: '15'
+      FORWARD_CONFIRM_MAX_RISE_LITERS: '100'
+    volumes:
+    - iperl-data:/data
+    - iperl-runtime:/opt/iperl
+    command:
+    - /bin/bash
+    - -c
+    - |
+      set -e
+
+      # ==========================================================
+      # SCHNELLER START MIT PERSISTENTEM CACHE
+      # ==========================================================
+      # Nur beim ersten Start dieser Version werden Python-Pakete
+      # und das OCR-Repository geladen. Danach bleibt alles im
+      # Volume "iperl-runtime" erhalten.
+      mkdir -p /opt/iperl
+
+      # FIX: Der Cache-Marker traegt jetzt einen Hash ueber Paketliste
+      # UND Repo-Ref. Aenderst du eine Version, baut sich die Runtime
+      # automatisch neu - vorher musstest du die Flagdatei von Hand
+      # loeschen, sonst lief stillschweigend der alte Stand weiter.
+      PKGS="numpy==1.26.4 pillow==10.4.0 requests==2.32.3 onnxruntime==1.18.1 paho-mqtt==2.1.0 flask==3.0.3"
+      OCR_REPO_REF="$${OCR_REPO_REF:-main}"
+      OCR_LOCK_FILE="/opt/iperl/ocr-repo-lock.json"
+
+      # Branch/Tag wird einmalig auf einen echten Commit-SHA aufgeloest.
+      # Der Lock bleibt im persistenten Runtime-Volume erhalten.
+      OCR_EFFECTIVE_REF="$$(
+        OCR_REPO_REF="$$OCR_REPO_REF" \
+        OCR_LOCK_FILE="$$OCR_LOCK_FILE" \
+        python - <<'PYREF'
+      import json
+      import os
+      import re
+      import urllib.parse
+      import urllib.request
+
+      requested = (
+          os.environ.get("OCR_REPO_REF", "main").strip()
+          or "main"
+      )
+
+      lock_file = os.environ["OCR_LOCK_FILE"]
+
+      def is_sha(value):
+          return bool(
+              re.fullmatch(
+                  r"[0-9a-fA-F]{40}",
+                  value or ""
+              )
+          )
+
+      try:
+          with open(lock_file, "r") as f:
+              locked = json.load(f)
+
+          if (
+              locked.get("requested") == requested
+              and
+              is_sha(locked.get("resolved"))
+          ):
+              print(locked["resolved"].lower())
+              raise SystemExit(0)
+      except SystemExit:
+          raise
+      except Exception:
+          pass
+
+      if is_sha(requested):
+          resolved = requested.lower()
+      else:
+          api_url = (
+              "https://api.github.com/repos/"
+              "Tinnci/anshin/commits/"
+              +
+              urllib.parse.quote(
+                  requested,
+                  safe=""
+              )
+          )
+
+          req = urllib.request.Request(
+              api_url,
+              headers={
+                  "User-Agent":
+                  "iperl-watermeter"
+              }
+          )
+
+          with urllib.request.urlopen(
+              req,
+              timeout=30
+          ) as response:
+              payload = json.load(response)
+
+          resolved = str(
+              payload.get("sha", "")
+          ).lower()
+
+          if not is_sha(resolved):
+              raise RuntimeError(
+                  "GitHub lieferte keinen gueltigen Commit-SHA"
+              )
+
+      tmp = lock_file + ".tmp"
+
+      with open(tmp, "w") as f:
+          json.dump(
+              {
+                  "requested": requested,
+                  "resolved": resolved
+              },
+              f
+          )
+
+      os.replace(tmp, lock_file)
+      print(resolved)
+      PYREF
+      )"
+
+      if ! printf '%s' "$$OCR_EFFECTIVE_REF" | grep -Eq '^[0-9a-f]{40}$$'; then
+        echo "FEHLER: OCR-Repo konnte nicht auf einen Commit-SHA fixiert werden." >&2
+        exit 1
+      fi
+
+      export OCR_EFFECTIVE_REF
+
+      echo "OCR-Repo angefordert: $$OCR_REPO_REF"
+      echo "OCR-Repo fest gepinnt: $$OCR_EFFECTIVE_REF"
+
+      RUNTIME_ID=$$(printf '%s|%s|%s' "$$PKGS" "$$OCR_EFFECTIVE_REF" "$${OCR_REPO_SHA256:-}" | sha256sum | cut -c1-16)
+      READY_FILE="/opt/iperl/.runtime-$${RUNTIME_ID}-ready"
+
+      if [ ! -f "$$READY_FILE" ]; then
+        echo "========================================"
+        echo "ERSTER START: Runtime wird einmalig eingerichtet ..."
+        echo "Spaetere Stack-Updates starten deutlich schneller."
+        echo "========================================"
+
+        rm -rf /opt/iperl/python /opt/iperl/repo
+        mkdir -p /opt/iperl/python
+
+        # Alte Runtime-Marker entfernen, damit sich keine Leichen ansammeln.
+        rm -f /opt/iperl/.runtime-*-ready /opt/iperl/.runtime-v1-ready
+
+        # FIX: pillow, requests und flask sind jetzt ebenfalls gepinnt.
+        # Vorher konnten zwei Container aus derselben YAML
+        # unterschiedliche Software haben.
+        echo "Installiere Python-Pakete einmalig ..."
+        python -m pip install \
+          --no-cache-dir \
+          --target /opt/iperl/python \
+          $$PKGS
+
+        echo "Lade OCR-Repository/Modell einmalig ..."
+        python - <<'PYBOOT'
+      import hashlib
+      import io
+      import os
+      import shutil
+      import urllib.request
+      import zipfile
+
+      runtime = "/opt/iperl"
+      repo = os.path.join(runtime, "repo")
+
+      # V7.5: Download nur ueber den zuvor aufgeloesten Commit-SHA.
+      # Optional OCR_REPO_SHA256 setzen, um auch das Archiv zu verifizieren.
+      ref = os.environ.get("OCR_EFFECTIVE_REF", "").strip()
+
+      if not ref:
+          raise RuntimeError("OCR_EFFECTIVE_REF fehlt")
+      url = (
+          "https://github.com/Tinnci/anshin/archive/%s.zip" % ref
+      )
+      print("OCR-Repo-Ref:", ref)
+
+      req = urllib.request.Request(
+          url,
+          headers={"User-Agent": "iperl-watermeter"}
+      )
+
+      with urllib.request.urlopen(req, timeout=60) as response:
+          data = response.read()
+
+      expected = os.environ.get("OCR_REPO_SHA256", "").strip().lower()
+      actual = hashlib.sha256(data).hexdigest()
+      print("Archiv-SHA256:", actual)
+
+      if expected and expected != actual:
+          raise RuntimeError(
+              "Pruefsumme des OCR-Archivs stimmt nicht: "
+              "erwartet %s, erhalten %s" % (expected, actual)
+          )
+
+      tmp = os.path.join(runtime, "_repo_extract")
+      shutil.rmtree(tmp, ignore_errors=True)
+      os.makedirs(tmp, exist_ok=True)
+
+      with zipfile.ZipFile(io.BytesIO(data)) as archive:
+          archive.extractall(tmp)
+
+      dirs = [
+          os.path.join(tmp, name)
+          for name in os.listdir(tmp)
+          if os.path.isdir(os.path.join(tmp, name))
+      ]
+
+      if len(dirs) != 1:
+          raise RuntimeError("GitHub-Archiv hat unerwartete Struktur")
+
+      shutil.rmtree(repo, ignore_errors=True)
+      shutil.move(dirs[0], repo)
+      shutil.rmtree(tmp, ignore_errors=True)
+
+      model = os.path.join(
+          repo,
+          "seven_segment_ocr",
+          "exported",
+          "svtr_seven_seg.onnx"
+      )
+
+      if not os.path.exists(model):
+          raise RuntimeError("ONNX-Modell wurde nicht gefunden")
+
+      print("OCR-Repository bereit:", repo)
+      PYBOOT
+
+        touch "$$READY_FILE"
+        echo "Runtime-Cache fertig."
+      else
+        echo "Runtime-Cache vorhanden -> Installation wird uebersprungen."
+      fi
+
+      # Bestehende App erwartet das Modell unter /repo.
+      ln -sfn /opt/iperl/repo /repo
+
+      # Bibliotheken aus dem persistenten Cache laden.
+      export PYTHONPATH="/opt/iperl/python"
+
+      echo "App-Datei über Docker Config eingebunden."
+      echo "V7.5.5: Forward-Guard + Baseline-Fix + Compose-Dollar-Fix aktiv."
+      echo "Starte iPERL-Anwendung ..."
+      exec python -u /app.py
+    configs:
+    - source: iperl_app_py
+      target: /app.py
+volumes:
+  iperl-data: null
+  iperl-runtime: null
+configs:
+  iperl_app_py:
+    content: |-
+      import os
+      import io
+      import json
+      import re
+      import base64
+      import time
+      import threading
+      import traceback
+      from datetime import datetime
+
+      # Docker läuft standardmäßig oft in UTC.
+      # TZ kommt aus docker-compose; tzset sorgt dafür, dass datetime.now()
+      # und der OpenAI-Tageszähler wirklich Europe/Berlin verwenden.
+      if hasattr(time, "tzset"):
+          time.tzset()
+
+      import requests
+      import numpy as np
+      import onnxruntime as ort
+      import paho.mqtt.client as mqtt
+
+      from PIL import Image, ImageDraw, ImageOps, ImageEnhance
+      from flask import (
+          Flask,
+          jsonify,
+          Response,
+          render_template_string,
+          redirect,
+          request
+      )
+
+
+      # =========================================================
+      # KONFIGURATION
+      # =========================================================
+
+      DEFAULT_CAMERA_SOURCE = os.getenv(
+          "CAMERA_SOURCE",
+          os.getenv("IMAGE_URL", "")
+      ).strip()
+
+      DEFAULT_IMAGE_ROTATION = os.getenv(
+          "IMAGE_ROTATION",
+          "90L"
+      ).strip().upper()
+
+      # =========================================================
+      # PERSISTENTE DIENST-/API-KONFIGURATION
+      # =========================================================
+
+      SYSTEM_CONFIG_FILE = (
+          "/data/system_config.json"
+      )
+
+
+      def load_system_config():
+          try:
+              if os.path.exists(
+                  SYSTEM_CONFIG_FILE
+              ):
+                  with open(
+                      SYSTEM_CONFIG_FILE,
+                      "r"
+                  ) as f:
+                      value = json.load(f)
+
+                  if isinstance(
+                      value,
+                      dict
+                  ):
+                      return value
+
+          except Exception as e:
+              print(
+                  "System-Konfiguration konnte "
+                  "nicht geladen werden:",
+                  e,
+                  flush=True
+              )
+
+          return {}
+
+
+      SYSTEM_CONFIG = load_system_config()
+
+
+      def config_value(
+          key,
+          env_name,
+          default=""
+      ):
+          if key in SYSTEM_CONFIG:
+              return SYSTEM_CONFIG[
+                  key
+              ]
+
+          return os.getenv(
+              env_name,
+              default
+          )
+
+
+      MQTT_HOST = str(
+          config_value(
+              "mqtt_host",
+              "MQTT_HOST",
+              "192.168.1.3"
+          )
+      ).strip()
+
+      MQTT_PORT = int(
+          config_value(
+              "mqtt_port",
+              "MQTT_PORT",
+              "1884"
+          )
+      )
+
+      MQTT_USERNAME = str(
+          config_value(
+              "mqtt_username",
+              "MQTT_USERNAME",
+              ""
+          )
+      )
+
+      MQTT_PASSWORD = str(
+          config_value(
+              "mqtt_password",
+              "MQTT_PASSWORD",
+              ""
+          )
+      )
+
+      MQTT_TOPIC = os.getenv(
+          "MQTT_TOPIC",
+          "iperl/watermeter/value"
+      )
+
+      MQTT_STATUS_TOPIC = os.getenv(
+          "MQTT_STATUS_TOPIC",
+          "iperl/watermeter/status"
+      )
+
+      INTERVAL_SECONDS = int(
+          os.getenv(
+              "INTERVAL_SECONDS",
+              "60"
+          )
+      )
+
+      MAX_JUMP_LITERS = int(
+          os.getenv(
+              "MAX_JUMP_LITERS",
+              "500"
+          )
+      )
+
+
+      FORWARD_CONFIRMATIONS = max(
+          1,
+          int(
+              os.getenv(
+                  "FORWARD_CONFIRMATIONS",
+                  "2"
+              )
+          )
+      )
+
+      FORWARD_CONFIRM_MIN_SECONDS = max(
+          1,
+          int(
+              os.getenv(
+                  "FORWARD_CONFIRM_MIN_SECONDS",
+                  "15"
+              )
+          )
+      )
+
+      FORWARD_CONFIRM_MAX_RISE_LITERS = max(
+          1,
+          int(
+              os.getenv(
+                  "FORWARD_CONFIRM_MAX_RISE_LITERS",
+                  "100"
+              )
+          )
+      )
+
+      OPENAI_API_KEY = str(
+          config_value(
+              "openai_api_key",
+              "OPENAI_API_KEY",
+              ""
+          )
+      ).strip()
+
+      OPENAI_MODEL = os.getenv(
+          "OPENAI_MODEL",
+          "gpt-5.6-terra"
+      ).strip()
+
+      openai_enabled_value = config_value(
+          "openai_enabled",
+          "OPENAI_FALLBACK_ENABLED",
+          "false"
+      )
+
+      if isinstance(
+          openai_enabled_value,
+          bool
+      ):
+          OPENAI_FALLBACK_ENABLED = (
+              openai_enabled_value
+          )
+      else:
+          OPENAI_FALLBACK_ENABLED = (
+              str(
+                  openai_enabled_value
+              ).strip().lower()
+              in {
+                  "1",
+                  "true",
+                  "yes",
+                  "on"
+              }
+          )
+
+      try:
+          OPENAI_DAILY_LIMIT = int(
+              config_value(
+                  "openai_daily_limit",
+                  "OPENAI_DAILY_LIMIT",
+                  "20"
+              )
+          )
+      except Exception:
+          OPENAI_DAILY_LIMIT = 20
+
+      # Sinnvolle Grenzen fuer die Web-Einstellung.
+      OPENAI_DAILY_LIMIT = max(
+          1,
+          min(
+              OPENAI_DAILY_LIMIT,
+              1000
+          )
+      )
+
+      AUTO_CALIBRATION_ENABLED = (
+          os.getenv(
+              "AUTO_CALIBRATION_ENABLED",
+              "true"
+          ).strip().lower()
+          in {"1", "true", "yes", "on"}
+      )
+
+      AUTO_CALIBRATION_CONFIRMATIONS = int(
+          os.getenv(
+              "AUTO_CALIBRATION_CONFIRMATIONS",
+              "3"
+          )
+      )
+
+
+      # =========================================================
+      # MODELL
+      # =========================================================
+
+      MODEL = (
+          "/repo/"
+          "seven_segment_ocr/"
+          "exported/"
+          "svtr_seven_seg.onnx"
+      )
+
+      MODEL_H = 128
+      MODEL_W = 256
+
+      CHARSET = "0123456789/. -\n"
+
+      STATE_FILE = "/data/state.json"
+      CAMERA_CONFIG_FILE = "/data/camera_config.json"
+
+      VALID_ROTATIONS = {"0", "90L", "90R", "180"}
+
+
+      # =========================================================
+      # KAMERA-KONFIGURATION
+      # =========================================================
+
+      def normalize_camera_url(source):
+          source = (source or "").strip()
+
+          if not source:
+              return ""
+
+          if not source.startswith(("http://", "https://")):
+              source = "http://" + source
+
+          # Nur Host/IP angegeben -> Snapshot-Endpunkt ergänzen.
+          without_scheme = source.split("://", 1)[1]
+          if "/" not in without_scheme:
+              source = source.rstrip("/") + "/snapshot.jpg"
+          elif without_scheme.endswith("/"):
+              source = source + "snapshot.jpg"
+
+          return source
+
+
+      def load_camera_config():
+          cfg = {
+              "source": DEFAULT_CAMERA_SOURCE,
+              "rotation": DEFAULT_IMAGE_ROTATION
+              if DEFAULT_IMAGE_ROTATION in VALID_ROTATIONS
+              else "0"
+          }
+
+          try:
+              if os.path.exists(CAMERA_CONFIG_FILE):
+                  with open(CAMERA_CONFIG_FILE, "r") as f:
+                      saved = json.load(f)
+
+                  if isinstance(saved, dict):
+                      if "source" in saved:
+                          cfg["source"] = str(saved["source"]).strip()
+
+                      saved_rotation = str(
+                          saved.get("rotation", cfg["rotation"])
+                      ).upper()
+
+                      if saved_rotation in VALID_ROTATIONS:
+                          cfg["rotation"] = saved_rotation
+
+          except Exception as e:
+              print(
+                  "Kamera-Konfiguration konnte nicht geladen werden:",
+                  e,
+                  flush=True
+              )
+
+          return cfg
+
+
+      def save_camera_config(cfg):
+          os.makedirs("/data", exist_ok=True)
+          temp_file = CAMERA_CONFIG_FILE + ".tmp"
+
+          with open(temp_file, "w") as f:
+              json.dump(cfg, f)
+
+          os.replace(temp_file, CAMERA_CONFIG_FILE)
+
+
+      camera_config = load_camera_config()
+
+
+      def get_camera_source():
+          with lock:
+              return camera_config.get("source", "")
+
+
+      def get_camera_rotation():
+          with lock:
+              rotation = str(
+                  camera_config.get("rotation", "0")
+              ).upper()
+
+          return rotation if rotation in VALID_ROTATIONS else "0"
+
+
+      def apply_rotation(image, rotation):
+          if rotation == "90L":
+              return image.transpose(Image.Transpose.ROTATE_90)
+
+          if rotation == "90R":
+              return image.transpose(Image.Transpose.ROTATE_270)
+
+          if rotation == "180":
+              return image.transpose(Image.Transpose.ROTATE_180)
+
+          return image
+
+
+      # =========================================================
+      # FINALE OCR-REGIONEN
+      # =========================================================
+
+      # Der echte iPERL-Zählerstand besteht aus ALLEN neun Ziffern:
+      #
+      #     002 155652
+      #
+      # Die letzten drei Stellen sind Liter/Nachkommastellen.
+      # 002155652 entspricht also 2155.652 m3.
+      EXPECTED_DIGITS = 9
+      PREFIX_DIGITS = 3
+      MAIN_DIGITS = 6
+
+      # Wegen des großen Abstands zwischen "002" und "155652" lesen
+      # wir zwei Sequenzen und setzen sie anschließend zusammen.
+      # Das ist robuster, als alle 9 Stellen auf 256 Pixel Breite
+      # zusammenzuquetschen.
+      # WICHTIG:
+      # Diese Koordinaten beziehen sich auf das ECHTE, um 90 Grad
+      # gedrehte Kamerabild (nicht auf die Pixel eines Browser-Screenshots).
+      #
+      # Nachkalibriert anhand der aktuell eingeblendeten Boxen:
+      # linker Block = 3 Ziffern, rechter Block = 6 Ziffern.
+      PREFIX_REGION = (105,930,555,1105)
+      MAIN_REGION = (720,930,1515,1105)
+
+      # Einzelboxen nur als Fallback und für die Vorschau.
+      REGIONS = [
+          # Präfix: eng um die drei sichtbaren LCD-Ziffern
+          (110,940,230,1098),      # Stelle 1
+          (245,940,390,1098),      # Stelle 2
+          (410,940,550,1098),      # Stelle 3
+
+          # Hauptwert: sechs einzelne Ziffern
+          (725,940,790,1098),      # Stelle 4
+          (800,940,920,1098),      # Stelle 5
+          (935,940,1068,1098),     # Stelle 6
+          (1115,940,1245,1098),    # Stelle 7
+          (1255,940,1385,1098),    # Stelle 8
+          (1395,940,1510,1098)     # Stelle 9
+      ]
+
+
+      def tuple_region(value, fallback):
+          try:
+              if (
+                  isinstance(value, (list, tuple))
+                  and
+                  len(value) == 4
+              ):
+                  return tuple(int(x) for x in value)
+          except Exception:
+              pass
+
+          return fallback
+
+
+      def get_prefix_region():
+          return tuple_region(
+              state.get("prefix_region_override"),
+              PREFIX_REGION
+          )
+
+
+      def get_main_region():
+          return tuple_region(
+              state.get("main_region_override"),
+              MAIN_REGION
+          )
+
+
+      def shift_region(region, dx, dy):
+          x1, y1, x2, y2 = region
+
+          return (
+              x1 + dx,
+              y1 + dy,
+              x2 + dx,
+              y2 + dy
+          )
+
+
+      def map_child_region(
+          region,
+          base_parent,
+          target_parent
+      ):
+          """Einzelbox relativ zur verschobenen/vergroesserten Hauptbox skalieren."""
+          bx1, by1, bx2, by2 = base_parent
+          tx1, ty1, tx2, ty2 = target_parent
+          rx1, ry1, rx2, ry2 = region
+
+          bw = max(1, bx2 - bx1)
+          bh = max(1, by2 - by1)
+          tw = max(1, tx2 - tx1)
+          th = max(1, ty2 - ty1)
+
+          return (
+              int(round(
+                  tx1 + ((rx1 - bx1) / bw) * tw
+              )),
+              int(round(
+                  ty1 + ((ry1 - by1) / bh) * th
+              )),
+              int(round(
+                  tx1 + ((rx2 - bx1) / bw) * tw
+              )),
+              int(round(
+                  ty1 + ((ry2 - by1) / bh) * th
+              ))
+          )
+
+
+      def normalize_digit_regions(value):
+          """Validiert neun einzelne OCR-Rechtecke."""
+          if (
+              not isinstance(value, list)
+              or
+              len(value) != 9
+          ):
+              return None
+
+          result = []
+
+          try:
+              for region in value:
+                  if (
+                      not isinstance(region, (list, tuple))
+                      or
+                      len(region) != 4
+                  ):
+                      return None
+
+                  x1, y1, x2, y2 = [
+                      int(round(float(v)))
+                      for v in region
+                  ]
+
+                  if x2 <= x1 or y2 <= y1:
+                      return None
+
+                  if (
+                      (x2 - x1) < 12
+                      or
+                      (y2 - y1) < 20
+                  ):
+                      return None
+
+                  result.append(
+                      (x1, y1, x2, y2)
+                  )
+
+          except Exception:
+              return None
+
+          return result
+
+
+      def get_fallback_regions():
+          """
+          Priorität:
+          1. neun manuell im Web gezeichnete rote Einzelboxen
+          2. automatisch aus Prefix/Main abgeleitete Defaultboxen
+          """
+          if "state" in globals():
+              stored = normalize_digit_regions(
+                  state.get(
+                      "digit_ocr_regions"
+                  )
+              )
+
+              if stored is not None:
+                  return stored
+
+          prefix_now = get_prefix_region()
+          main_now = get_main_region()
+
+          result = []
+
+          for index, region in enumerate(REGIONS):
+              if index < PREFIX_DIGITS:
+                  result.append(
+                      map_child_region(
+                          region,
+                          PREFIX_REGION,
+                          prefix_now
+                      )
+                  )
+              else:
+                  result.append(
+                      map_child_region(
+                          region,
+                          MAIN_REGION,
+                          main_now
+                      )
+                  )
+
+          return result
+
+
+      # =========================================================
+      # FLASK / GLOBALER STATUS
+      # =========================================================
+
+      app = Flask(__name__)
+
+      lock = threading.Lock()
+      measurement_lock = threading.Lock()
+
+      runtime = {
+          "raw": None,
+          "m3": None,
+          "ok": False,
+          "reason": "Noch keine Messung",
+          "digits": [],
+          "timestamp": None,
+          "time_text": "-",
+          "duration": None,
+          "mqtt": False,
+          "image": None,
+          "raw_image": None,
+          "measurements": 0,
+          "errors": 0,
+          "source": "-",
+          "openai_status": "bereit",
+          "openai_calls_today": 0,
+          "calibration_status": "-"
+      }
+
+
+      # =========================================================
+      # STATE
+      # =========================================================
+
+      def load_state():
+
+          if not os.path.exists(
+              STATE_FILE
+          ):
+              return {}
+
+          try:
+
+              with open(
+                  STATE_FILE,
+                  "r"
+              ) as f:
+
+                  return json.load(f)
+
+          except Exception as e:
+
+              print(
+                  "State konnte nicht geladen werden:",
+                  e,
+                  flush=True
+              )
+
+              return {}
+
+
+      def save_state(state):
+
+          os.makedirs(
+              "/data",
+              exist_ok=True
+          )
+
+          temp_file = (
+              STATE_FILE +
+              ".tmp"
+          )
+
+          with open(
+              temp_file,
+              "w"
+          ) as f:
+
+              json.dump(
+                  state,
+                  f
+              )
+
+          os.replace(
+              temp_file,
+              STATE_FILE
+          )
+
+
+      def save_system_config(
+          new_config
+      ):
+          os.makedirs(
+              "/data",
+              exist_ok=True
+          )
+
+          temp_file = (
+              SYSTEM_CONFIG_FILE +
+              ".tmp"
+          )
+
+          with open(
+              temp_file,
+              "w"
+          ) as f:
+              json.dump(
+                  new_config,
+                  f
+              )
+
+          os.replace(
+              temp_file,
+              SYSTEM_CONFIG_FILE
+          )
+
+
+      state = load_state()
+
+      OCR_GEOMETRY_PROFILE = "red-boxes-only-v7"
+
+      if state.get("ocr_geometry_profile") != OCR_GEOMETRY_PROFILE:
+          state.pop("prefix_region_override", None)
+          state.pop("main_region_override", None)
+          state.pop("local_ocr_regions", None)
+          state.pop("calibration_candidate", None)
+          state.pop("calibration_last_applied", None)
+          state["ocr_geometry_profile"] = OCR_GEOMETRY_PROFILE
+          save_state(state)
+          print(
+              "OCR-Geometrie V7 aktiviert: nur noch 9 rote Ziffernboxen werden gespeichert.",
+              flush=True
+          )
+          print(
+              "OCR V7 Default-Prefix:",
+              PREFIX_REGION,
+              "| Haupt:",
+              MAIN_REGION,
+              flush=True
+          )
+
+      try:
+          runtime["openai_calls_today"] = int(
+              state.get(
+                  "openai_count",
+                  0
+              )
+          )
+      except Exception:
+          runtime["openai_calls_today"] = 0
+
+
+      # =========================================================
+      # MQTT
+      # =========================================================
+
+      mqtt_client = mqtt.Client(
+          mqtt.CallbackAPIVersion.VERSION2
+      )
+
+
+      if MQTT_USERNAME:
+
+          mqtt_client.username_pw_set(
+              MQTT_USERNAME,
+              MQTT_PASSWORD
+          )
+
+
+      # FIX: Last Will ergaenzt. Ohne diesen blieb der Sensor in
+      # Home Assistant nach einem harten Absturz (oder dem
+      # os._exit(0) beim Speichern der Einstellungen) fuer immer
+      # auf dem letzten retained Wert stehen - ohne "unavailable".
+      mqtt_client.will_set(
+          MQTT_STATUS_TOPIC,
+          json.dumps(
+              {
+                  "ok": False,
+                  "status": "offline"
+              }
+          ),
+          qos=1,
+          retain=True
+      )
+
+
+      def on_connect(
+          client,
+          userdata,
+          flags,
+          reason_code,
+          properties
+      ):
+
+          try:
+
+              success = (
+                  reason_code.value == 0
+              )
+
+          except Exception:
+
+              success = (
+                  str(reason_code).lower()
+                  ==
+                  "success"
+              )
+
+
+          with lock:
+
+              runtime[
+                  "mqtt"
+              ] = success
+
+
+          if success:
+
+              print(
+                  "MQTT: verbunden",
+                  flush=True
+              )
+
+          else:
+
+              print(
+                  "MQTT: Verbindung fehlgeschlagen:",
+                  reason_code,
+                  flush=True
+              )
+
+
+      def on_disconnect(
+          client,
+          userdata,
+          disconnect_flags,
+          reason_code,
+          properties
+      ):
+
+          with lock:
+
+              runtime[
+                  "mqtt"
+              ] = False
+
+
+          print(
+              "MQTT: getrennt:",
+              reason_code,
+              flush=True
+          )
+
+
+      mqtt_client.on_connect = (
+          on_connect
+      )
+
+      mqtt_client.on_disconnect = (
+          on_disconnect
+      )
+
+
+      def connect_mqtt():
+
+          if not MQTT_HOST:
+              print(
+                  "MQTT: noch nicht konfiguriert",
+                  flush=True
+              )
+
+              with lock:
+                  runtime[
+                      "mqtt"
+                  ] = False
+
+              return
+
+          try:
+              print(
+                  "MQTT: verbinde asynchron mit %s:%d ..."
+                  %
+                  (
+                      MQTT_HOST,
+                      MQTT_PORT
+                  ),
+                  flush=True
+              )
+
+              mqtt_client.connect_async(
+                  MQTT_HOST,
+                  MQTT_PORT,
+                  60
+              )
+
+              mqtt_client.loop_start()
+
+          except Exception as e:
+              print(
+                  "MQTT: Startfehler:",
+                  e,
+                  flush=True
+              )
+
+              with lock:
+                  runtime[
+                      "mqtt"
+                  ] = False
+
+
+      # =========================================================
+      # ONNX LADEN
+      # =========================================================
+
+      print(
+          "Lade ONNX-Modell...",
+          flush=True
+      )
+
+      session = ort.InferenceSession(
+          MODEL,
+          providers=[
+              "CPUExecutionProvider"
+          ]
+      )
+
+      input_info = (
+          session.get_inputs()[0]
+      )
+
+      print(
+          "ONNX-Modell geladen.",
+          flush=True
+      )
+
+
+      # =========================================================
+      # FILTER FUER ZIFFER 6
+      # =========================================================
+
+      def threshold50(image):
+
+          array = np.asarray(
+              image
+          )
+
+          binary = np.where(
+              array < 50,
+              0,
+              255
+          ).astype(
+              np.uint8
+          )
+
+          return Image.fromarray(
+              binary
+          )
+
+
+      # =========================================================
+      # OCR
+      # =========================================================
+
+      def recognize(image):
+
+          # Das Modell erwartet 256x128. Fuer einzelne Ziffern UND
+          # komplette Zahlenfolgen wird das Seitenverhaeltnis erhalten.
+          # Wichtig: nie breiter als die Modellflaeche skalieren.
+          max_w = 248
+          max_h = 112
+
+          ratio = min(
+              max_w / image.width,
+              max_h / image.height
+          )
+
+          new_width = max(
+              1,
+              int(round(image.width * ratio))
+          )
+
+          new_height = max(
+              1,
+              int(round(image.height * ratio))
+          )
+
+          resized = image.resize(
+              (
+                  new_width,
+                  new_height
+              ),
+              Image.Resampling.LANCZOS
+          )
+
+          array = np.asarray(image)
+
+          background = int(
+              np.percentile(
+                  array,
+                  85
+              )
+          )
+
+          canvas = Image.new(
+              "L",
+              (
+                  MODEL_W,
+                  MODEL_H
+              ),
+              background
+          )
+
+          x_offset = (
+              MODEL_W -
+              new_width
+          ) // 2
+
+          y_offset = (
+              MODEL_H -
+              new_height
+          ) // 2
+
+          canvas.paste(
+              resized,
+              (
+                  x_offset,
+                  y_offset
+              )
+          )
+
+          x = np.asarray(
+              canvas,
+              dtype=np.float32
+          )
+
+          x = (
+              x /
+              255.0
+          )
+
+          x = x.reshape(
+              1,
+              1,
+              MODEL_H,
+              MODEL_W
+          )
+
+          output = session.run(
+              None,
+              {
+                  input_info.name:
+                  x
+              }
+          )[0]
+
+          logits = output[
+              :,
+              0,
+              :
+          ]
+
+          indices = np.argmax(
+              logits,
+              axis=1
+          )
+
+          characters = []
+          previous = -1
+
+          for raw_index in indices:
+
+              index = int(raw_index)
+
+              if (
+                  index != 0
+                  and
+                  index != previous
+              ):
+
+                  char_index = (
+                      index - 1
+                  )
+
+                  if (
+                      0 <= char_index
+                      < len(CHARSET)
+                  ):
+
+                      characters.append(
+                          CHARSET[
+                              char_index
+                          ]
+                      )
+
+              previous = index
+
+          text = "".join(
+              characters
+          )
+
+          # Dezimalpunkt/Komma oder andere Zeichen interessieren fuer
+          # den Rohwert nicht. Es bleiben nur die Ziffern uebrig.
+          return "".join(
+              character
+              for character in text
+              if character.isdigit()
+          )
+
+
+      def recognize_sequence_region(
+          gray,
+          region,
+          expected_digits,
+          label
+      ):
+
+          crop = gray.crop(
+              region
+          )
+
+          variants = [
+              (
+                  "normal",
+                  crop
+              ),
+              (
+                  "autocontrast",
+                  ImageOps.autocontrast(
+                      crop,
+                      cutoff=1
+                  )
+              ),
+              (
+                  "contrast1.35",
+                  ImageEnhance.Contrast(
+                      crop
+                  ).enhance(
+                      1.35
+                  )
+              )
+          ]
+
+          valid = []
+
+          for mode, variant in variants:
+
+              value = recognize(
+                  variant
+              )
+
+              print(
+                  "%s-OCR [%s]: %s"
+                  %
+                  (
+                      label,
+                      mode,
+                      value
+                      if value
+                      else "<leer>"
+                  ),
+                  flush=True
+              )
+
+              if (
+                  len(value) ==
+                  expected_digits
+                  and
+                  value.isdigit()
+              ):
+
+                  valid.append(
+                      (
+                          value,
+                          mode
+                      )
+                  )
+
+          if not valid:
+
+              return (
+                  None,
+                  None
+              )
+
+          counts = {}
+
+          for value, mode in valid:
+              counts[value] = (
+                  counts.get(
+                      value,
+                      0
+                  ) + 1
+              )
+
+          best_value = max(
+              counts,
+              key=lambda v: (
+                  counts[v],
+                  -next(
+                      i
+                      for i, item
+                      in enumerate(valid)
+                      if item[0] == v
+                  )
+              )
+          )
+
+          best_mode = next(
+              mode
+              for value, mode
+              in valid
+              if value == best_value
+          )
+
+          best_votes = counts[best_value]
+
+          if best_votes < 2:
+              print(
+                  "%s-OCR unsicher: nur %d übereinstimmende Variante(n)"
+                  %
+                  (
+                      label,
+                      best_votes
+                  ),
+                  flush=True
+              )
+
+              return (
+                  None,
+                  None
+              )
+
+          return (
+              best_value,
+              best_mode
+          )
+
+
+      # =========================================================
+      # BILD HOLEN
+      # =========================================================
+
+      def get_image():
+          source = get_camera_source()
+          image_url = normalize_camera_url(source)
+
+          if not image_url:
+              raise RuntimeError(
+                  "Keine Kamera-IP/URL konfiguriert"
+              )
+
+          response = requests.get(
+              image_url,
+              timeout=20,
+              headers={
+                  "Cache-Control":
+                  "no-cache",
+
+                  "Pragma":
+                  "no-cache"
+              }
+          )
+
+          response.raise_for_status()
+
+          image = Image.open(
+              io.BytesIO(
+                  response.content
+              )
+          ).convert("RGB")
+
+          rotation = get_camera_rotation()
+          image = apply_rotation(
+              image,
+              rotation
+          )
+
+          return image
+
+
+      # =========================================================
+      # VORSCHAUBILD
+      # =========================================================
+
+      def make_preview(
+          image,
+          digit_details
+      ):
+
+          preview = image.copy()
+
+          draw = ImageDraw.Draw(
+              preview
+          )
+
+          # Cyan = automatisch aus den roten Boxen berechnete 3er-Bloecke.
+          # Diese Cyan-Boxen kann der Benutzer NICHT mehr separat einstellen.
+          local_regions = get_local_ocr_regions()
+
+          for label, sequence_region in [
+              ("AUTO 1: ZIFFER 1-3", local_regions[0]),
+              ("AUTO 2: ZIFFER 4-6", local_regions[1]),
+              ("AUTO 3: ZIFFER 7-9", local_regions[2])
+          ]:
+              draw.rectangle(
+                  sequence_region,
+                  outline=(
+                      0,
+                      255,
+                      255
+                  ),
+                  width=3
+              )
+
+              draw.text(
+                  (
+                      sequence_region[0],
+                      max(
+                          0,
+                          sequence_region[1] - 22
+                      )
+                  ),
+                  label,
+                  fill=(
+                      0,
+                      255,
+                      255
+                  )
+              )
+
+          # Rot = die neun tatsaechlich editierbaren Einzelziffer-Boxen.
+          for index, region in enumerate(
+              get_fallback_regions()
+          ):
+
+              value = "?"
+
+              if index < len(
+                  digit_details
+              ):
+                  value = str(
+                      digit_details[
+                          index
+                      ].get(
+                          "value",
+                          "?"
+                      )
+                  )
+
+              draw.rectangle(
+                  region,
+                  outline=(
+                      255,
+                      0,
+                      0
+                  ),
+                  width=3
+              )
+
+              draw.text(
+                  (
+                      region[0] + 3,
+                      region[1] + 3
+                  ),
+                  "%d:%s"
+                  %
+                  (
+                      index + 1,
+                      value
+                  ),
+                  fill=(
+                      255,
+                      0,
+                      0
+                  )
+              )
+
+          buffer = io.BytesIO()
+
+          preview.save(
+              buffer,
+              format="JPEG",
+              quality=90
+          )
+
+          return buffer.getvalue()
+
+
+      # =========================================================
+      # LOKALE OCR / OPENAI-FAILSAFE
+      # =========================================================
+
+      def grouped_region(
+          regions,
+          first_index,
+          last_index,
+          pad_x=4,
+          pad_y=3
+      ):
+          selected = regions[
+              first_index:last_index
+          ]
+
+          x1 = min(
+              region[0]
+              for region in selected
+          )
+          y1 = min(
+              region[1]
+              for region in selected
+          )
+          x2 = max(
+              region[2]
+              for region in selected
+          )
+          y2 = max(
+              region[3]
+              for region in selected
+          )
+
+          return (
+              max(0, x1 - pad_x),
+              max(0, y1 - pad_y),
+              x2 + pad_x,
+              y2 + pad_y
+          )
+
+
+      def normalize_local_regions(value):
+          """Validiert drei OCR-Rechtecke: Präfix, Haupt links, Haupt rechts."""
+          if (
+              not isinstance(value, list)
+              or
+              len(value) != 3
+          ):
+              return None
+
+          result = []
+
+          try:
+              for region in value:
+                  if (
+                      not isinstance(region, (list, tuple))
+                      or
+                      len(region) != 4
+                  ):
+                      return None
+
+                  x1, y1, x2, y2 = [
+                      int(round(float(v)))
+                      for v in region
+                  ]
+
+                  if x2 <= x1 or y2 <= y1:
+                      return None
+
+                  if (
+                      (x2 - x1) < 20
+                      or
+                      (y2 - y1) < 20
+                  ):
+                      return None
+
+                  result.append(
+                      (x1, y1, x2, y2)
+                  )
+
+          except Exception:
+              return None
+
+          return result
+
+
+      def get_local_ocr_regions():
+          """
+          Die drei Cyan-OCR-Bloecke werden NICHT mehr gespeichert.
+          Sie entstehen automatisch aus den neun roten Einzelziffer-Boxen:
+
+          Rot 1-3 -> Cyan 1
+          Rot 4-6 -> Cyan 2
+          Rot 7-9 -> Cyan 3
+          """
+          digit_regions = get_fallback_regions()
+
+          return [
+              grouped_region(
+                  digit_regions,
+                  0,
+                  3
+              ),
+              grouped_region(
+                  digit_regions,
+                  3,
+                  6
+              ),
+              grouped_region(
+                  digit_regions,
+                  6,
+                  9
+              )
+          ]
+
+
+      def sync_parent_regions_from_local(local_regions):
+          """
+          Hält die alten Prefix/Main-Regionen synchron.
+          Das ist wichtig für OpenAI-Crop und vorhandene Vorschau-Funktionen.
+          """
+          local_regions = normalize_local_regions(
+              [
+                  list(region)
+                  for region in local_regions
+              ]
+          )
+
+          if local_regions is None:
+              return
+
+          prefix = local_regions[0]
+          left = local_regions[1]
+          right = local_regions[2]
+
+          main = (
+              min(left[0], right[0]),
+              min(left[1], right[1]),
+              max(left[2], right[2]),
+              max(left[3], right[3])
+          )
+
+          state["prefix_region_override"] = list(prefix)
+          state["main_region_override"] = list(main)
+
+
+      def read_local_meter(image):
+          gray = image.convert("L")
+
+          # Diese drei Bereiche entsprechen 1:1 den im Web gezeichneten Boxen.
+          # Jede Box enthält genau drei Ziffern.
+          local_regions = get_local_ocr_regions()
+
+          prefix_region = local_regions[0]
+          main_left_region = local_regions[1]
+          main_right_region = local_regions[2]
+
+          prefix_raw, prefix_mode = (
+              recognize_sequence_region(
+                  gray,
+                  prefix_region,
+                  3,
+                  "Prefix"
+              )
+          )
+
+          main_left_raw, main_left_mode = (
+              recognize_sequence_region(
+                  gray,
+                  main_left_region,
+                  3,
+                  "Haupt-L"
+              )
+          )
+
+          main_right_raw, main_right_mode = (
+              recognize_sequence_region(
+                  gray,
+                  main_right_region,
+                  3,
+                  "Haupt-R"
+              )
+          )
+
+          if (
+              prefix_raw is not None
+              and
+              main_left_raw is not None
+              and
+              main_right_raw is not None
+          ):
+              raw = (
+                  prefix_raw
+                  +
+                  main_left_raw
+                  +
+                  main_right_raw
+              )
+
+              details = []
+
+              for index, value in enumerate(
+                  prefix_raw
+              ):
+                  details.append({
+                      "position": index + 1,
+                      "value": value,
+                      "mode":
+                      "prefix-" + prefix_mode
+                  })
+
+              for index, value in enumerate(
+                  main_left_raw
+              ):
+                  details.append({
+                      "position":
+                      4 + index,
+                      "value": value,
+                      "mode":
+                      "hauptL-" + main_left_mode
+                  })
+
+              for index, value in enumerate(
+                  main_right_raw
+              ):
+                  details.append({
+                      "position":
+                      7 + index,
+                      "value": value,
+                      "mode":
+                      "hauptR-" + main_right_mode
+                  })
+
+              print(
+                  "Lokale 3+3+3-OCR:",
+                  raw,
+                  flush=True
+              )
+
+              return (
+                  raw,
+                  details,
+                  "3+3+3"
+              )
+
+          print(
+              "3+3+3-OCR unsicher -> lokale Einzelboxen.",
+              flush=True
+          )
+
+          digits = []
+          details = []
+          fallback_regions = get_fallback_regions()
+
+          # Auch die Einzelboxen bekommen jetzt dieselben drei
+          # Vorverarbeitungen und brauchen 2 übereinstimmende Stimmen.
+          for index, region in enumerate(
+              fallback_regions
+          ):
+              value, mode = recognize_sequence_region(
+                  gray,
+                  region,
+                  1,
+                  "Ziffer-%d" % (index + 1)
+              )
+
+              if value is None:
+                  return (
+                      None,
+                      details,
+                      "Ziffer %d lokal nicht sicher"
+                      %
+                      (index + 1)
+                  )
+
+              digits.append(value)
+
+              details.append({
+                  "position": index + 1,
+                  "value": value,
+                  "mode":
+                  "fallback-" + mode
+              })
+
+          raw = "".join(digits)
+
+          if (
+              len(raw) != EXPECTED_DIGITS
+              or
+              not raw.isdigit()
+          ):
+              return (
+                  None,
+                  details,
+                  "Lokale OCR ungueltig"
+              )
+
+          print(
+              "Lokale Einzelbox-OCR:",
+              raw,
+              flush=True
+          )
+
+          return (
+              raw,
+              details,
+              "einzelboxen-voting"
+          )
+
+
+      def openai_configured():
+          return (
+              OPENAI_FALLBACK_ENABLED
+              and
+              bool(OPENAI_API_KEY)
+              and
+              not OPENAI_API_KEY.startswith("HIER_")
+          )
+
+
+      def openai_usage_today():
+          today = datetime.now().strftime(
+              "%Y-%m-%d"
+          )
+
+          if state.get("openai_day") != today:
+              state["openai_day"] = today
+              state["openai_count"] = 0
+              save_state(state)
+
+          return int(
+              state.get(
+                  "openai_count",
+                  0
+              )
+          )
+
+
+      def reserve_openai_call():
+          count = openai_usage_today()
+
+          if count >= OPENAI_DAILY_LIMIT:
+              raise RuntimeError(
+                  "OpenAI-Tageslimit erreicht (%d)"
+                  %
+                  OPENAI_DAILY_LIMIT
+              )
+
+          state["openai_count"] = count + 1
+          save_state(state)
+
+          with lock:
+              runtime["openai_calls_today"] = (
+                  count + 1
+              )
+
+
+      # OpenAI-Cropping erfolgt ausschliesslich in prepare_openai_meter_crop().
+
+      def image_to_data_url(image):
+          # Das Bild ist an dieser Stelle bereits fuer OpenAI
+          # zugeschnitten. Hier NICHT erneut croppen.
+          if image.width > 2048:
+              ratio = 2048 / image.width
+
+              image = image.resize(
+                  (
+                      2048,
+                      max(
+                          1,
+                          int(
+                              round(
+                                  image.height *
+                                  ratio
+                              )
+                          )
+                      )
+                  ),
+                  Image.Resampling.LANCZOS
+              )
+
+          buffer = io.BytesIO()
+
+          image.save(
+              buffer,
+              format="JPEG",
+              quality=85,
+              optimize=True
+          )
+
+          encoded = base64.b64encode(
+              buffer.getvalue()
+          ).decode("ascii")
+
+          return (
+              "data:image/jpeg;base64,"
+              +
+              encoded
+          )
+
+
+      def extract_openai_text(data):
+          parts = []
+
+          for item in data.get("output", []):
+              if item.get("type") != "message":
+                  continue
+
+              for content in item.get(
+                  "content",
+                  []
+              ):
+                  if (
+                      content.get("type")
+                      ==
+                      "output_text"
+                  ):
+                      parts.append(
+                          content.get(
+                              "text",
+                              ""
+                          )
+                      )
+
+          return "\\n".join(parts).strip()
+
+
+      def prepare_openai_meter_crop(image):
+          """
+          OpenAI bekommt nur den Anzeigenbereich.
+          Sicherheitsrand + Defaultregionen sorgen dafuer, dass OpenAI
+          die Ziffern auch dann noch sieht, wenn lokale OCR-Boxen verrutschen.
+          """
+          prefix = get_prefix_region()
+          main = get_main_region()
+
+          x1 = min(
+              prefix[0],
+              main[0],
+              PREFIX_REGION[0],
+              MAIN_REGION[0]
+          )
+          y1 = min(
+              prefix[1],
+              main[1],
+              PREFIX_REGION[1],
+              MAIN_REGION[1]
+          )
+          x2 = max(
+              prefix[2],
+              main[2],
+              PREFIX_REGION[2],
+              MAIN_REGION[2]
+          )
+          y2 = max(
+              prefix[3],
+              main[3],
+              PREFIX_REGION[3],
+              MAIN_REGION[3]
+          )
+
+          pad_x = 100
+          pad_y = 70
+
+          x1 = max(0, x1 - pad_x)
+          y1 = max(0, y1 - pad_y)
+          x2 = min(image.width, x2 + pad_x)
+          y2 = min(image.height, y2 + pad_y)
+
+          crop = image.crop(
+              (x1, y1, x2, y2)
+          )
+
+          # NICHT hochskalieren: Hochskalieren erzeugt keine neuen
+          # Bildinformationen, kann aber mehr Vision-Tokens verursachen.
+          # Das Original-Crop bleibt pixelgenau erhalten.
+          print(
+              "OpenAI-Crop (nur Anzeige, Originalauflösung):",
+              "%dx%d"
+              %
+              (
+                  crop.width,
+                  crop.height
+              ),
+              flush=True
+          )
+
+          return crop
+
+
+      def openai_read_meter_once(
+          image,
+          run_number
+      ):
+          reserve_openai_call()
+
+          prompt = (
+              "Lies den 9-stelligen iPERL-Zählerstand im Bild. "
+              "Exakt 3 Ziffern links + 6 rechts; führende Nullen behalten. "
+              "Antworte NUR mit 9 Ziffern oder ERROR."
+          )
+
+          content = [
+              {
+                  "type": "input_text",
+                  "text": prompt
+              }
+          ]
+
+          meter_crop = prepare_openai_meter_crop(
+              image
+          )
+
+          content.append({
+              "type": "input_image",
+              "image_url":
+              image_to_data_url(meter_crop),
+              "detail": "high"
+          })
+
+          payload = {
+              "model": OPENAI_MODEL,
+              "store": False,
+              "reasoning": {
+                  "effort": "none"
+              },
+              "max_output_tokens": 32,
+              "input": [
+                  {
+                      "role": "user",
+                      "content": content
+                  }
+              ]
+          }
+
+          response = requests.post(
+              "https://api.openai.com/v1/responses",
+              headers={
+                  "Authorization":
+                  "Bearer " +
+                  OPENAI_API_KEY,
+                  "Content-Type":
+                  "application/json"
+              },
+              json=payload,
+              timeout=45
+          )
+
+          if not response.ok:
+              raise RuntimeError(
+                  "OpenAI API HTTP %d: %s"
+                  %
+                  (
+                      response.status_code,
+                      response.text[:250]
+                  )
+              )
+
+          answer = extract_openai_text(
+              response.json()
+          )
+
+          match = re.search(
+              r"(?<!\d)(\d{9})(?!\d)",
+              answer
+          )
+
+          if not match:
+              print(
+                  "OpenAI %d: kein eindeutiger 9-stelliger Wert"
+                  %
+                  run_number,
+                  flush=True
+              )
+              return None
+
+          raw = match.group(1)
+
+          print(
+              "OpenAI %d:"
+              %
+              run_number,
+              raw,
+              flush=True
+          )
+
+          return raw
+
+
+      def openai_read_meter(images):
+          if not openai_configured():
+              raise RuntimeError(
+                  "OpenAI-Fallback nicht konfiguriert"
+              )
+
+          results = []
+
+          if not images:
+              raise RuntimeError(
+                  "Keine Bilder für OpenAI vorhanden"
+              )
+
+          # Zwei unabhängige Stimmen auf zwei verschiedenen frischen Fotos.
+          # Dadurch sieht OpenAI insgesamt weiterhin beide Aufnahmen,
+          # aber nicht mehr beide Bilder in JEDEM API-Aufruf.
+          first_image = images[0]
+          second_image = (
+              images[1]
+              if len(images) > 1
+              else images[0]
+          )
+
+          for run_number, vote_image in (
+              (1, first_image),
+              (2, second_image)
+          ):
+              value = openai_read_meter_once(
+                  vote_image,
+                  run_number
+              )
+
+              if value is not None:
+                  results.append(value)
+
+          # Wenn beide vorhandenen Ergebnisse gleich sind, reicht das.
+          if (
+              len(results) >= 2
+              and
+              results[0] == results[1]
+          ):
+              raw = results[0]
+
+              with lock:
+                  runtime["openai_status"] = (
+                      "2/2 stimmen überein: "
+                      +
+                      raw
+                  )
+
+              print(
+                  "OpenAI-Mehrheit: 2/2 ->",
+                  raw,
+                  flush=True
+              )
+
+              return raw
+
+          # Sonst dritte Auswertung als Stichentscheid.
+          # Stichentscheid: erneut hochauflösend auf einem Originalfoto.
+          # Kein künstliches Upscaling und weiterhin detail=high.
+          tie_image = (
+              first_image
+              if len(results) >= 2
+              else second_image
+          )
+
+          value = openai_read_meter_once(
+              tie_image,
+              3
+          )
+
+          if value is not None:
+              results.append(value)
+
+          if not results:
+              raise RuntimeError(
+                  "OpenAI konnte keinen eindeutigen "
+                  "9-stelligen Wert lesen"
+              )
+
+          counts = {}
+
+          for value in results:
+              counts[value] = (
+                  counts.get(
+                      value,
+                      0
+                  )
+                  +
+                  1
+              )
+
+          best_value = max(
+              counts,
+              key=counts.get
+          )
+
+          best_votes = counts[
+              best_value
+          ]
+
+          if best_votes < 2:
+              with lock:
+                  runtime["openai_status"] = (
+                      "keine 2er-Mehrheit: "
+                      +
+                      ", ".join(results)
+                  )
+
+              raise RuntimeError(
+                  "OpenAI-Auswertungen uneinig: "
+                  +
+                  ", ".join(results)
+              )
+
+          with lock:
+              runtime["openai_status"] = (
+                  "Mehrheit %d/%d: %s"
+                  %
+                  (
+                      best_votes,
+                      len(results),
+                      best_value
+                  )
+              )
+
+          print(
+              "OpenAI-Mehrheit:",
+              "%d/%d"
+              %
+              (
+                  best_votes,
+                  len(results)
+              ),
+              "->",
+              best_value,
+              flush=True
+          )
+
+          return best_value
+
+
+      # =========================================================
+      # KONTROLLIERTE SELBSTKALIBRIERUNG
+      # =========================================================
+
+      def region_inside_image(
+          region,
+          image
+      ):
+          x1, y1, x2, y2 = region
+
+          return (
+              0 <= x1 < x2 <= image.width
+              and
+              0 <= y1 < y2 <= image.height
+          )
+
+
+      def score_region_for_target(
+          gray,
+          region,
+          target
+      ):
+          if not region_inside_image(
+              region,
+              gray
+          ):
+              return 0
+
+          crop = gray.crop(region)
+
+          variants = [
+              crop,
+              ImageOps.autocontrast(
+                  crop,
+                  cutoff=1
+              ),
+              ImageEnhance.Contrast(
+                  crop
+              ).enhance(1.35)
+          ]
+
+          return sum(
+              1
+              for variant in variants
+              if recognize(variant) == target
+          )
+
+
+      def region_distance(
+          base_region,
+          candidate
+      ):
+          return sum(
+              abs(int(a) - int(b))
+              for a, b
+              in zip(
+                  base_region,
+                  candidate
+              )
+          )
+
+
+      def safe_region(
+          region,
+          image
+      ):
+          x1, y1, x2, y2 = [
+              int(round(v))
+              for v in region
+          ]
+
+          x1 = max(
+              0,
+              min(
+                  x1,
+                  image.width - 2
+              )
+          )
+          y1 = max(
+              0,
+              min(
+                  y1,
+                  image.height - 2
+              )
+          )
+          x2 = max(
+              x1 + 1,
+              min(
+                  x2,
+                  image.width
+              )
+          )
+          y2 = max(
+              y1 + 1,
+              min(
+                  y2,
+                  image.height
+              )
+          )
+
+          if (
+              (x2 - x1) < 80
+              or
+              (y2 - y1) < 80
+          ):
+              return None
+
+          return (
+              x1,
+              y1,
+              x2,
+              y2
+          )
+
+
+      def search_candidate_set(
+          gray,
+          base_region,
+          target,
+          candidates,
+          tested
+      ):
+          """
+          Kandidaten werden nach kleinster geometrischer Aenderung sortiert.
+          Sobald ein Kandidat in mindestens 2 von 3 lokalen OCR-Varianten
+          exakt OpenAIs Referenzwert liest, ist er sicher genug.
+          """
+          unique = []
+
+          for candidate in candidates:
+              candidate = safe_region(
+                  candidate,
+                  gray
+              )
+
+              if (
+                  candidate is None
+                  or
+                  candidate in tested
+              ):
+                  continue
+
+              unique.append(candidate)
+
+          unique.sort(
+              key=lambda region:
+              region_distance(
+                  base_region,
+                  region
+              )
+          )
+
+          best_region = base_region
+          best_score = score_region_for_target(
+              gray,
+              base_region,
+              target
+          )
+
+          for candidate in unique:
+              tested.add(candidate)
+
+              score = score_region_for_target(
+                  gray,
+                  candidate,
+                  target
+              )
+
+              if (
+                  score > best_score
+                  or
+                  (
+                      score == best_score
+                      and
+                      region_distance(
+                          base_region,
+                          candidate
+                      )
+                      <
+                      region_distance(
+                          base_region,
+                          best_region
+                      )
+                  )
+              ):
+                  best_region = candidate
+                  best_score = score
+
+              if score >= 2:
+                  return (
+                      candidate,
+                      score,
+                      True
+                  )
+
+          return (
+              best_region,
+              best_score,
+              False
+          )
+
+
+      def find_better_region(
+          gray,
+          base_region,
+          target
+      ):
+          """
+          Selbstheilende Suche:
+          1. Position verschieben
+          2. linke/rechte Kante und damit Breite anpassen
+          3. obere/untere Kante und damit Hoehe anpassen
+          4. kombinierte Feinjustierung
+
+          OpenAI liefert nur den korrekten Zieltext.
+          Der Container findet selbst die lokale OCR-Box, die denselben
+          Text in mindestens 2 von 3 Vorverarbeitungen erkennt.
+          """
+          base_region = safe_region(
+              base_region,
+              gray
+          )
+
+          if base_region is None:
+              return (
+                  None,
+                  0,
+                  0
+              )
+
+          base_score = score_region_for_target(
+              gray,
+              base_region,
+              target
+          )
+
+          if base_score >= 2:
+              return (
+                  base_region,
+                  base_score,
+                  1
+              )
+
+          tested = {
+              base_region
+          }
+
+          x1, y1, x2, y2 = base_region
+
+          # Stufe 1: reine Positionsverschiebung.
+          candidates = []
+
+          for dx in (
+              0,
+              -30,
+              30,
+              -60,
+              60,
+              -90,
+              90
+          ):
+              for dy in (
+                  0,
+                  -20,
+                  20,
+                  -40,
+                  40,
+                  -60,
+                  60
+              ):
+                  candidates.append(
+                      (
+                          x1 + dx,
+                          y1 + dy,
+                          x2 + dx,
+                          y2 + dy
+                      )
+                  )
+
+          region, score, found = (
+              search_candidate_set(
+                  gray,
+                  base_region,
+                  target,
+                  candidates,
+                  tested
+              )
+          )
+
+          if found:
+              return (
+                  region,
+                  score,
+                  len(tested)
+              )
+
+          # Stufe 2: Breite, X-Position und leichte Y-Abweichung.
+          candidates = []
+
+          left_offsets = (
+              0,
+              -20,
+              20,
+              -40,
+              40,
+              -70,
+              70,
+              -100,
+              100
+          )
+
+          right_offsets = (
+              0,
+              -20,
+              20,
+              -40,
+              40,
+              -70,
+              70,
+              -100,
+              100
+          )
+
+          for left in left_offsets:
+              for right in right_offsets:
+                  for dy in (
+                      0,
+                      -30,
+                      30
+                  ):
+                      candidates.append(
+                          (
+                              x1 + left,
+                              y1 + dy,
+                              x2 + right,
+                              y2 + dy
+                          )
+                      )
+
+          region, score, found = (
+              search_candidate_set(
+                  gray,
+                  base_region,
+                  target,
+                  candidates,
+                  tested
+              )
+          )
+
+          if found:
+              return (
+                  region,
+                  score,
+                  len(tested)
+              )
+
+          # Stufe 3: Hoehe und Y-Position anpassen.
+          candidates = []
+
+          top_offsets = (
+              0,
+              -15,
+              15,
+              -30,
+              30,
+              -50,
+              50,
+              -70,
+              70
+          )
+
+          bottom_offsets = (
+              0,
+              -15,
+              15,
+              -30,
+              30,
+              -50,
+              50,
+              -70,
+              70
+          )
+
+          for top in top_offsets:
+              for bottom in bottom_offsets:
+                  for dx in (
+                      0,
+                      -30,
+                      30
+                  ):
+                      candidates.append(
+                          (
+                              x1 + dx,
+                              y1 + top,
+                              x2 + dx,
+                              y2 + bottom
+                          )
+                      )
+
+          region, score, found = (
+              search_candidate_set(
+                  gray,
+                  base_region,
+                  target,
+                  candidates,
+                  tested
+              )
+          )
+
+          if found:
+              return (
+                  region,
+                  score,
+                  len(tested)
+              )
+
+          # Stufe 4: kombinierte moderate Groessen-/Positionskorrektur.
+          candidates = []
+
+          for dx in (
+              0,
+              -25,
+              25,
+              -50,
+              50
+          ):
+              for dy in (
+                  0,
+                  -20,
+                  20,
+                  -40,
+                  40
+              ):
+                  for grow_x in (
+                      0,
+                      -30,
+                      30,
+                      -60,
+                      60
+                  ):
+                      for grow_y in (
+                          0,
+                          -20,
+                          20,
+                          -40,
+                          40
+                      ):
+                          candidates.append(
+                              (
+                                  x1 + dx - grow_x,
+                                  y1 + dy - grow_y,
+                                  x2 + dx + grow_x,
+                                  y2 + dy + grow_y
+                              )
+                          )
+
+          region, score, found = (
+              search_candidate_set(
+                  gray,
+                  base_region,
+                  target,
+                  candidates,
+                  tested
+              )
+          )
+
+          return (
+              region,
+              score,
+              len(tested)
+          )
+
+
+      def regions_close(
+          first,
+          second,
+          tolerance=20
+      ):
+          try:
+              return all(
+                  abs(int(a) - int(b))
+                  <=
+                  tolerance
+                  for a, b
+                  in zip(
+                      first,
+                      second
+                  )
+              )
+          except Exception:
+              return False
+
+
+      def average_region(
+          old_region,
+          new_region,
+          old_hits
+      ):
+          old_hits = max(
+              1,
+              int(old_hits)
+          )
+
+          return [
+              int(round(
+                  (
+                      int(old_value) * old_hits
+                      +
+                      int(new_value)
+                  )
+                  /
+                  (old_hits + 1)
+              ))
+              for old_value, new_value
+              in zip(
+                  old_region,
+                  new_region
+              )
+          ]
+
+
+      def consider_auto_calibration(
+          image,
+          openai_raw
+      ):
+          """
+          Self-Healing arbeitet weiterhin effizient mit 3 x 3 Ziffern.
+          Gespeichert werden aber ausschliesslich die neun roten Boxen.
+
+          Wenn OpenAI z.B. fuer Ziffer 4-6 den korrekten Wert bestaetigt,
+          wird die gefundene Verschiebung/Groessenaenderung proportional
+          auf die roten Boxen 4, 5 und 6 uebertragen.
+          """
+          if not AUTO_CALIBRATION_ENABLED:
+              return
+
+          if (
+              not isinstance(openai_raw, str)
+              or
+              len(openai_raw) != EXPECTED_DIGITS
+              or
+              not openai_raw.isdigit()
+          ):
+              return
+
+          gray = image.convert("L")
+          current_digit_regions = get_fallback_regions()
+          current_groups = get_local_ocr_regions()
+
+          targets = [
+              openai_raw[0:3],
+              openai_raw[3:6],
+              openai_raw[6:9]
+          ]
+
+          candidate_groups = []
+          scores = []
+          test_counts = []
+
+          for index in range(3):
+              (
+                  candidate,
+                  score,
+                  tests
+              ) = find_better_region(
+                  gray,
+                  current_groups[index],
+                  targets[index]
+              )
+
+              candidate_groups.append(
+                  candidate
+              )
+              scores.append(
+                  score
+              )
+              test_counts.append(
+                  tests
+              )
+
+          print(
+              "AUTO-KALIBRIERUNG ROT->3ER:",
+              "Ziele",
+              targets,
+              "| Scores",
+              scores,
+              "| Tests",
+              test_counts,
+              "| Gruppen",
+              candidate_groups,
+              flush=True
+          )
+
+          if (
+              any(
+                  region is None
+                  for region in candidate_groups
+              )
+              or
+              any(
+                  score < 2
+                  for score in scores
+              )
+          ):
+              with lock:
+                  runtime[
+                      "calibration_status"
+                  ] = (
+                      "OpenAI korrekt, rote Boxen noch ohne sicheren Self-Healing-Treffer"
+                  )
+
+              return
+
+          candidate_groups = [
+              list(region)
+              for region in candidate_groups
+          ]
+
+          previous = state.get(
+              "calibration_candidate"
+          )
+
+          previous_groups = None
+
+          if isinstance(
+              previous,
+              dict
+          ):
+              previous_groups = normalize_local_regions(
+                  previous.get(
+                      "group_regions"
+                  )
+              )
+
+          same_area = (
+              previous_groups is not None
+              and
+              all(
+                  regions_close(
+                      previous_groups[index],
+                      candidate_groups[index]
+                  )
+                  for index in range(3)
+              )
+          )
+
+          if same_area:
+              old_hits = int(
+                  previous.get(
+                      "hits",
+                      0
+                  )
+              )
+
+              hits = old_hits + 1
+
+              averaged = []
+
+              for index in range(3):
+                  averaged.append(
+                      average_region(
+                          previous_groups[index],
+                          candidate_groups[index],
+                          old_hits
+                      )
+                  )
+
+              candidate_groups = averaged
+
+          else:
+              hits = 1
+
+          state[
+              "calibration_candidate"
+          ] = {
+              "group_regions":
+              candidate_groups,
+              "hits":
+              hits
+          }
+
+          with lock:
+              runtime[
+                  "calibration_status"
+              ] = (
+                  "Self-Healing rote Boxen %d/%d"
+                  %
+                  (
+                      hits,
+                      AUTO_CALIBRATION_CONFIRMATIONS
+                  )
+              )
+
+          print(
+              "AUTO-KALIBRIERUNG Kandidat:",
+              candidate_groups,
+              "| Bestaetigung",
+              "%d/%d"
+              %
+              (
+                  hits,
+                  AUTO_CALIBRATION_CONFIRMATIONS
+              ),
+              flush=True
+          )
+
+          if (
+              hits
+              >=
+              AUTO_CALIBRATION_CONFIRMATIONS
+          ):
+              new_digit_regions = []
+
+              # Jede gefundene 3er-Gruppen-Korrektur wird auf ihre
+              # drei roten Einzelziffern proportional uebertragen.
+              for group_index in range(3):
+                  old_parent = current_groups[
+                      group_index
+                  ]
+
+                  new_parent = tuple(
+                      candidate_groups[
+                          group_index
+                      ]
+                  )
+
+                  first_digit = (
+                      group_index
+                      *
+                      3
+                  )
+
+                  for digit_index in range(
+                      first_digit,
+                      first_digit + 3
+                  ):
+                      mapped = map_child_region(
+                          current_digit_regions[
+                              digit_index
+                          ],
+                          old_parent,
+                          new_parent
+                      )
+
+                      mapped = safe_region(
+                          mapped,
+                          image
+                      )
+
+                      if mapped is None:
+                          mapped = current_digit_regions[
+                              digit_index
+                          ]
+
+                      new_digit_regions.append(
+                          list(
+                              mapped
+                          )
+                      )
+
+              validated = normalize_digit_regions(
+                  new_digit_regions
+              )
+
+              if validated is None:
+                  print(
+                      "AUTO-KALIBRIERUNG: neue rote Boxen ungueltig -> nicht uebernommen.",
+                      flush=True
+                  )
+                  return
+
+              state[
+                  "digit_ocr_regions"
+              ] = [
+                  list(region)
+                  for region in validated
+              ]
+
+              # Alte Cyan-Speicherung bewusst entfernen.
+              state.pop(
+                  "local_ocr_regions",
+                  None
+              )
+
+              derived_groups = (
+                  get_local_ocr_regions()
+              )
+
+              sync_parent_regions_from_local(
+                  derived_groups
+              )
+
+              state.pop(
+                  "calibration_candidate",
+                  None
+              )
+
+              state[
+                  "calibration_last_applied"
+              ] = int(
+                  time.time()
+              )
+
+              with lock:
+                  runtime[
+                      "calibration_status"
+                  ] = (
+                      "9 rote OCR-Boxen automatisch fein korrigiert"
+                  )
+
+              print(
+                  "AUTO-KALIBRIERUNG ROTE BOXEN UEBERNOMMEN:",
+                  state[
+                      "digit_ocr_regions"
+                  ],
+                  flush=True
+              )
+
+          save_state(
+              state
+          )
+
+
+      # =========================================================
+      # PLAUSIBILITAET
+      # =========================================================
+
+      def check_value(
+          new_raw
+      ):
+
+          previous_raw = (
+              state.get(
+                  "last_valid"
+              )
+          )
+
+
+          if previous_raw is None:
+
+              return (
+                  True,
+                  "Erste Messung"
+              )
+
+
+          # FIX: Diese Regel war dauerhaft aktiv und damit ein
+          # Schlupfloch - JEDER OCR-Fehler mit falscher Stellenzahl
+          # umging Rueckwaerts- und MAX_JUMP-Pruefung und landete
+          # mit retain=True im MQTT-Topic.
+          # Jetzt greift die Migration nur noch genau einmal und
+          # wird dauerhaft im State vermerkt.
+          if len(str(previous_raw)) != len(str(new_raw)):
+
+              if not state.get("format_migration_done"):
+
+                  state["format_migration_done"] = True
+                  save_state(state)
+
+                  return (
+                      True,
+                      "Zaehlerformat gewechselt (einmalig)"
+                  )
+
+              return (
+                  False,
+                  "Unerwartete Stellenzahl: %d statt %d"
+                  %
+                  (
+                      len(str(new_raw)),
+                      len(str(previous_raw))
+                  )
+              )
+
+
+          new_value = int(
+              new_raw
+          )
+
+          previous_value = int(
+              previous_raw
+          )
+
+          difference = (
+              new_value -
+              previous_value
+          )
+
+
+          if difference < 0:
+
+              return (
+                  False,
+                  "Zählerstand rückwärts"
+              )
+
+
+          if (
+              difference >
+              MAX_JUMP_LITERS
+          ):
+
+              return (
+                  False,
+                  "Unplausibler Sprung: %d Liter"
+                  %
+                  difference
+              )
+
+
+          return (
+              True,
+              "OK"
+          )
+
+
+      # =========================================================
+      # V7.5.5 FORWARD GUARD
+      # =========================================================
+
+      def clear_pending_forward(
+          save=True
+      ):
+          if "pending_forward" in state:
+              state.pop(
+                  "pending_forward",
+                  None
+              )
+
+              if save:
+                  save_state(state)
+
+
+      def forward_guard(
+          raw
+      ):
+          """
+          Verhindert, dass eine einzelne falsche OCR wie 001316397 sofort
+          den letzten gültigen Stand 001316391 überschreibt.
+
+          Gleichbleibender Stand:
+              sofort erlaubt.
+
+          Positiver Sprung:
+              zunächst nur als Kandidat merken.
+              Danach sind FORWARD_CONFIRMATIONS spätere, zeitlich getrennte,
+              nicht rückläufige Bestätigungen nötig.
+
+          Dadurch darf ein OCR-Ausreißer nicht mehr allein MQTT/Influx und
+          last_valid verändern.
+          """
+          previous_raw = state.get(
+              "last_valid"
+          )
+
+          if previous_raw is None:
+              clear_pending_forward(
+                  save=False
+              )
+              return (
+                  True,
+                  "Erste Messung"
+              )
+
+          previous_text = str(
+              previous_raw
+          )
+
+          if (
+              len(previous_text) != EXPECTED_DIGITS
+              or
+              not previous_text.isdigit()
+              or
+              len(str(raw)) != EXPECTED_DIGITS
+              or
+              not str(raw).isdigit()
+          ):
+              clear_pending_forward(
+                  save=False
+              )
+              return (
+                  True,
+                  "Forward-Guard bei Formatwechsel nicht angewendet"
+              )
+
+          previous_value = int(
+              previous_text
+          )
+          new_value = int(
+              raw
+          )
+          difference = (
+              new_value -
+              previous_value
+          )
+
+          # Gleichbleibender Zählerstand ist sicher.
+          # Ein eventuell wartender falscher Vorwärts-Kandidat wird verworfen.
+          if difference == 0:
+              if state.get(
+                  "pending_forward"
+              ):
+                  print(
+                      "FORWARD-GUARD:",
+                      "Zähler ist wieder exakt auf Basis",
+                      raw,
+                      "-> wartender Vorwärts-Kandidat verworfen.",
+                      flush=True
+                  )
+
+                  clear_pending_forward()
+
+              return (
+                  True,
+                  "OK"
+              )
+
+          # Rückwärts / zu großer Sprung werden weiterhin von check_value()
+          # abgelehnt. Hier nur defensiv behandeln.
+          if (
+              difference < 0
+              or
+              difference > MAX_JUMP_LITERS
+          ):
+              return (
+                  False,
+                  "Forward-Guard: unplausibler Kandidat"
+              )
+
+          now = int(
+              time.time()
+          )
+
+          pending = state.get(
+              "pending_forward"
+          )
+
+          # Nur Pending-Daten verwenden, die zur AKTUELLEN Basis gehören.
+          valid_pending = (
+              isinstance(
+                  pending,
+                  dict
+              )
+              and
+              str(
+                  pending.get(
+                      "base",
+                      ""
+                  )
+              )
+              ==
+              previous_text
+              and
+              str(
+                  pending.get(
+                      "raw",
+                      ""
+                  )
+              ).isdigit()
+          )
+
+          if not valid_pending:
+              state["pending_forward"] = {
+                  "base":
+                  previous_text,
+                  "raw":
+                  str(raw),
+                  "first_seen":
+                  now,
+                  "last_seen":
+                  now,
+                  "confirmations":
+                  0
+              }
+
+              save_state(state)
+
+              return (
+                  False,
+                  "Vorwärtssprung +%d L wartet auf zeitliche Bestätigung (0/%d)"
+                  %
+                  (
+                      difference,
+                      FORWARD_CONFIRMATIONS
+                  )
+              )
+
+          pending_raw = str(
+              pending["raw"]
+          )
+          pending_value = int(
+              pending_raw
+          )
+          last_seen = int(
+              pending.get(
+                  "last_seen",
+                  pending.get(
+                      "first_seen",
+                      0
+                  )
+              )
+              or
+              0
+          )
+          elapsed = (
+              now -
+              last_seen
+          )
+
+          # Mehrere OCR-Aufnahmen derselben perform_measurement()-Runde
+          # zählen ausdrücklich NICHT als mehrere Bestätigungen.
+          if elapsed < FORWARD_CONFIRM_MIN_SECONDS:
+              return (
+                  False,
+                  "Vorwärts-Kandidat %s wartet auf nächste zeitlich getrennte Messung"
+                  %
+                  pending_raw
+              )
+
+          # Fällt die spätere Lesung wieder unter den vorherigen Vorwärts-Kandidaten,
+          # war der ältere Kandidat sehr wahrscheinlich ein OCR-Ausreißer.
+          # Der niedrigere, aber weiterhin plausible Wert wird NEU vorgemerkt.
+          if new_value < pending_value:
+              state["pending_forward"] = {
+                  "base":
+                  previous_text,
+                  "raw":
+                  str(raw),
+                  "first_seen":
+                  now,
+                  "last_seen":
+                  now,
+                  "confirmations":
+                  0
+              }
+
+              save_state(state)
+
+              return (
+                  False,
+                  "Vorwärts-Kandidat korrigiert: %s -> %s; Bestätigung beginnt neu"
+                  %
+                  (
+                      pending_raw,
+                      raw
+                  )
+              )
+
+          rise_since_pending = (
+              new_value -
+              pending_value
+          )
+
+          if (
+              rise_since_pending
+              >
+              FORWARD_CONFIRM_MAX_RISE_LITERS
+          ):
+              state["pending_forward"] = {
+                  "base":
+                  previous_text,
+                  "raw":
+                  str(raw),
+                  "first_seen":
+                  now,
+                  "last_seen":
+                  now,
+                  "confirmations":
+                  0
+              }
+
+              save_state(state)
+
+              return (
+                  False,
+                  "Vorwärts-Kandidat änderte sich zu stark (+%d L); Bestätigung beginnt neu"
+                  %
+                  rise_since_pending
+              )
+
+          confirmations = int(
+              pending.get(
+                  "confirmations",
+                  0
+              )
+              or
+              0
+          ) + 1
+
+          pending["raw"] = str(
+              raw
+          )
+          pending["last_seen"] = now
+          pending["confirmations"] = (
+              confirmations
+          )
+
+          state["pending_forward"] = pending
+          save_state(state)
+
+          if (
+              confirmations
+              <
+              FORWARD_CONFIRMATIONS
+          ):
+              return (
+                  False,
+                  "Vorwärtstrend bestätigt %d/%d: %s"
+                  %
+                  (
+                      confirmations,
+                      FORWARD_CONFIRMATIONS,
+                      raw
+                  )
+              )
+
+          print(
+              "FORWARD-GUARD BESTÄTIGT:",
+              previous_text,
+              "->",
+              raw,
+              "| Bestätigungen:",
+              confirmations,
+              flush=True
+          )
+
+          clear_pending_forward()
+
+          return (
+              True,
+              "Vorwärtstrend zeitlich bestätigt"
+          )
+
+
+      # =========================================================
+      # MQTT SENDEN
+      # =========================================================
+
+      def publish_mqtt(
+          raw,
+          cubic_meters,
+          details
+      ):
+
+          value_result = mqtt_client.publish(
+              MQTT_TOPIC,
+              raw,
+              qos=1,
+              retain=True
+          )
+
+          payload = {
+              "ok": True,
+              "raw": raw,
+              "m3": cubic_meters,
+              "liters": int(raw),
+              "digits": details,
+              "timestamp": int(
+                  time.time()
+              )
+          }
+
+          status_result = mqtt_client.publish(
+              MQTT_STATUS_TOPIC,
+              json.dumps(
+                  payload
+              ),
+              qos=1,
+              retain=True
+          )
+
+
+          if value_result.rc != mqtt.MQTT_ERR_SUCCESS:
+
+              print(
+                  "MQTT Publish Fehler:",
+                  value_result.rc,
+                  flush=True
+              )
+
+
+          if status_result.rc != mqtt.MQTT_ERR_SUCCESS:
+
+              print(
+                  "MQTT Status Publish Fehler:",
+                  status_result.rc,
+                  flush=True
+              )
+
+
+      # =========================================================
+      # MESSUNG
+      # =========================================================
+
+      def perform_measurement():
+
+          if not measurement_lock.acquire(
+              blocking=False
+          ):
+              return False
+
+          started = time.perf_counter()
+
+          try:
+              print("")
+              print(
+                  "Neue Messung...",
+                  flush=True
+              )
+
+              images = []
+              last_reason = (
+                  "Lokale OCR fehlgeschlagen"
+              )
+              forward_waiting = False
+
+              # Zwei frische lokale Aufnahmen.
+              # WICHTIG: Zwei Aufnahmen innerhalb derselben Runde zählen beim
+              # Forward-Guard NICHT als zwei zeitliche Bestätigungen.
+              for attempt in range(1, 3):
+                  image = get_image()
+                  images.append(image)
+
+                  preview = make_preview(
+                      image,
+                      []
+                  )
+
+                  raw_buffer = io.BytesIO()
+                  image.save(
+                      raw_buffer,
+                      format="JPEG",
+                      quality=95
+                  )
+                  raw_image_bytes = (
+                      raw_buffer.getvalue()
+                  )
+
+                  with lock:
+                      runtime["image"] = preview
+                      runtime[
+                          "raw_image"
+                      ] = raw_image_bytes
+                      runtime["timestamp"] = int(
+                          time.time()
+                      )
+                      runtime["time_text"] = (
+                          datetime.now()
+                          .strftime(
+                              "%d.%m.%Y %H:%M:%S"
+                          )
+                      )
+
+                  raw, details, local_info = (
+                      read_local_meter(
+                          image
+                      )
+                  )
+
+                  if raw is not None:
+                      accepted, reason = (
+                          check_value(raw)
+                      )
+
+                      if accepted:
+                          guard_ok, guard_reason = (
+                              forward_guard(raw)
+                          )
+
+                          if not guard_ok:
+                              forward_waiting = True
+                              last_reason = guard_reason
+
+                              print(
+                                  "Lokaler Versuch %d noch NICHT übernommen:"
+                                  %
+                                  attempt,
+                                  raw,
+                                  "|",
+                                  guard_reason,
+                                  flush=True
+                              )
+
+                          else:
+                              duration = (
+                                  time.perf_counter()
+                                  -
+                                  started
+                              )
+
+                              cubic_meters = (
+                                  int(raw) /
+                                  1000.0
+                              )
+
+                              preview = make_preview(
+                                  image,
+                                  details
+                              )
+
+                              now = int(
+                                  time.time()
+                              )
+
+                              time_text = (
+                                  datetime.now()
+                                  .strftime(
+                                      "%d.%m.%Y %H:%M:%S"
+                                  )
+                              )
+
+                              state[
+                                  "last_valid"
+                              ] = raw
+                              state[
+                                  "last_timestamp"
+                              ] = now
+
+                              # Sobald der echte Stand gespeichert wird,
+                              # darf kein Pending-Kandidat aus der alten Basis bleiben.
+                              state.pop(
+                                  "pending_forward",
+                                  None
+                              )
+
+                              save_state(state)
+
+                              publish_mqtt(
+                                  raw,
+                                  cubic_meters,
+                                  details
+                              )
+
+                              source_name = (
+                                  "lokal bestätigt"
+                                  if reason != "OK"
+                                  or
+                                  guard_reason
+                                  ==
+                                  "Vorwärtstrend zeitlich bestätigt"
+                                  else
+                                  (
+                                      "lokal"
+                                      if attempt == 1
+                                      else
+                                      "lokal retry"
+                                  )
+                              )
+
+                              with lock:
+                                  runtime.update({
+                                      "raw":
+                                      raw,
+                                      "m3":
+                                      cubic_meters,
+                                      "ok":
+                                      True,
+                                      "reason":
+                                      guard_reason,
+                                      "digits":
+                                      details,
+                                      "timestamp":
+                                      now,
+                                      "time_text":
+                                      time_text,
+                                      "duration":
+                                      round(
+                                          duration,
+                                          3
+                                      ),
+                                      "image":
+                                      preview,
+                                      "source":
+                                      source_name,
+                                      "openai_calls_today":
+                                      openai_usage_today(),
+                                      "measurements":
+                                      runtime[
+                                          "measurements"
+                                      ] + 1
+                                  })
+
+                              print(
+                                  "OCR:",
+                                  raw,
+                                  "| %.3f m3"
+                                  %
+                                  cubic_meters,
+                                  "| ACCEPTED",
+                                  "|",
+                                  guard_reason,
+                                  "| Quelle:",
+                                  source_name,
+                                  "| MQTT published",
+                                  flush=True
+                              )
+
+                              return True
+
+                      else:
+                          forward_waiting = False
+                          last_reason = reason
+
+                          print(
+                              "Lokaler Versuch %d verworfen:"
+                              %
+                              attempt,
+                              raw,
+                              "|",
+                              reason,
+                              flush=True
+                          )
+
+                  else:
+                      forward_waiting = False
+                      last_reason = local_info
+
+                      print(
+                          "Lokaler Versuch %d fehlgeschlagen:"
+                          %
+                          attempt,
+                          local_info,
+                          flush=True
+                      )
+
+                  if attempt == 1:
+                      time.sleep(0.35)
+
+              # Ein plausibler Vorwärts-Kandidat, der nur auf zeitliche
+              # Bestätigung wartet, ist KEIN OCR-Fehler und soll auch keinen
+              # OpenAI-Aufruf auslösen.
+              if forward_waiting:
+                  duration = (
+                      time.perf_counter()
+                      -
+                      started
+                  )
+
+                  with lock:
+                      runtime["ok"] = False
+                      runtime[
+                          "reason"
+                      ] = last_reason
+                      runtime[
+                          "duration"
+                      ] = round(
+                          duration,
+                          3
+                      )
+                      runtime[
+                          "source"
+                      ] = "Vorwärts-Kandidat"
+
+                  print(
+                      "FORWARD-GUARD:",
+                      last_reason,
+                      "| noch kein MQTT/Influx-Update",
+                      flush=True
+                  )
+
+                  return False
+
+              # Erst echte lokale OCR-Fehler dürfen optional zu OpenAI.
+              if not openai_configured():
+                  duration = (
+                      time.perf_counter()
+                      -
+                      started
+                  )
+
+                  message = (
+                      last_reason
+                      +
+                      " | OpenAI-Fallback deaktiviert"
+                  )
+
+                  with lock:
+                      runtime["ok"] = False
+                      runtime[
+                          "reason"
+                      ] = message
+                      runtime[
+                          "duration"
+                      ] = round(
+                          duration,
+                          3
+                      )
+                      runtime[
+                          "source"
+                      ] = "lokal verworfen"
+                      runtime["errors"] += 1
+
+                  print(
+                      "MESSUNG VERWORFEN:",
+                      message,
+                      "| letzter gültiger Wert bleibt unverändert",
+                      flush=True
+                  )
+
+                  return False
+
+              with lock:
+                  runtime[
+                      "openai_status"
+                  ] = "Fallback aktiv"
+
+              openai_raw = openai_read_meter(
+                  images
+              )
+
+              accepted, reason = check_value(
+                  openai_raw
+              )
+
+              details = [
+                  {
+                      "position": index + 1,
+                      "value": value,
+                      "mode": "openai"
+                  }
+                  for index, value
+                  in enumerate(openai_raw)
+              ]
+
+              duration = (
+                  time.perf_counter()
+                  -
+                  started
+              )
+
+              cubic_meters = (
+                  int(openai_raw) /
+                  1000.0
+              )
+
+              image = images[-1]
+              preview = make_preview(
+                  image,
+                  details
+              )
+
+              now = int(time.time())
+
+              time_text = (
+                  datetime.now()
+                  .strftime(
+                      "%d.%m.%Y %H:%M:%S"
+                  )
+              )
+
+              if accepted:
+                  guard_ok, guard_reason = (
+                      forward_guard(
+                          openai_raw
+                      )
+                  )
+              else:
+                  guard_ok = False
+                  guard_reason = reason
+
+              if not accepted:
+                  with lock:
+                      runtime.update({
+                          "raw":
+                          openai_raw,
+                          "m3":
+                          cubic_meters,
+                          "ok":
+                          False,
+                          "reason":
+                          "OpenAI unplausibel: "
+                          +
+                          reason,
+                          "digits":
+                          details,
+                          "timestamp":
+                          now,
+                          "time_text":
+                          time_text,
+                          "duration":
+                          round(
+                              duration,
+                              3
+                          ),
+                          "image":
+                          preview,
+                          "source":
+                          "OpenAI verworfen",
+                          "openai_calls_today":
+                          openai_usage_today(),
+                          "measurements":
+                          runtime[
+                              "measurements"
+                          ] + 1
+                      })
+
+                  print(
+                      "OPENAI REJECTED:",
+                      openai_raw,
+                      "|",
+                      reason,
+                      flush=True
+                  )
+
+                  return False
+
+              # Auch OpenAI darf einen neuen höheren Stand nicht mehr mit
+              # nur einer einzelnen Messrunde festschreiben.
+              if not guard_ok:
+                  with lock:
+                      runtime.update({
+                          "raw":
+                          openai_raw,
+                          "m3":
+                          cubic_meters,
+                          "ok":
+                          False,
+                          "reason":
+                          guard_reason,
+                          "digits":
+                          details,
+                          "timestamp":
+                          now,
+                          "time_text":
+                          time_text,
+                          "duration":
+                          round(
+                              duration,
+                              3
+                          ),
+                          "image":
+                          preview,
+                          "source":
+                          "OpenAI Vorwärts-Kandidat",
+                          "openai_calls_today":
+                          openai_usage_today(),
+                          "measurements":
+                          runtime[
+                              "measurements"
+                          ] + 1
+                      })
+
+                  print(
+                      "OPENAI FORWARD-GUARD:",
+                      openai_raw,
+                      "|",
+                      guard_reason,
+                      "| noch kein MQTT/Influx-Update",
+                      flush=True
+                  )
+
+                  return False
+
+              state[
+                  "last_valid"
+              ] = openai_raw
+              state[
+                  "last_timestamp"
+              ] = now
+              state.pop(
+                  "pending_forward",
+                  None
+              )
+              save_state(state)
+
+              publish_mqtt(
+                  openai_raw,
+                  cubic_meters,
+                  details
+              )
+
+              consider_auto_calibration(
+                  image,
+                  openai_raw
+              )
+
+              with lock:
+                  runtime.update({
+                      "raw":
+                      openai_raw,
+                      "m3":
+                      cubic_meters,
+                      "ok":
+                      True,
+                      "reason":
+                      "OpenAI-Fallback: "
+                      +
+                      guard_reason,
+                      "digits":
+                      details,
+                      "timestamp":
+                      now,
+                      "time_text":
+                      time_text,
+                      "duration":
+                      round(
+                          duration,
+                          3
+                      ),
+                      "image":
+                      preview,
+                      "source":
+                      "OpenAI bestätigt",
+                      "openai_calls_today":
+                      openai_usage_today(),
+                      "measurements":
+                      runtime[
+                          "measurements"
+                      ] + 1
+                  })
+
+              print(
+                  "OCR:",
+                  openai_raw,
+                  "| %.3f m3"
+                  %
+                  cubic_meters,
+                  "| ACCEPTED",
+                  "|",
+                  guard_reason,
+                  "| Quelle: OpenAI",
+                  "| MQTT published",
+                  flush=True
+              )
+
+              return True
+
+          except Exception as e:
+              duration = (
+                  time.perf_counter()
+                  -
+                  started
+              )
+
+              with lock:
+                  runtime["ok"] = False
+                  runtime["reason"] = str(e)
+                  runtime["duration"] = round(
+                      duration,
+                      3
+                  )
+                  runtime["errors"] += 1
+
+              print(
+                  "FEHLER:",
+                  str(e),
+                  flush=True
+              )
+              traceback.print_exc()
+
+              return False
+
+          finally:
+              measurement_lock.release()
+
+
+      # =========================================================
+      # AUTOMATISCHE MESSUNG
+      # =========================================================
+      def measurement_loop():
+
+          time.sleep(2)
+
+          while True:
+
+              perform_measurement()
+
+              time.sleep(
+                  INTERVAL_SECONDS
+              )
+
+
+      # =========================================================
+      # WEB-OBERFLAECHE
+      # =========================================================
+
+      HTML = """
+      <!doctype html>
+
+      <html lang="de">
+
+      <head>
+
+          <meta charset="utf-8">
+
+          <meta
+              name="viewport"
+              content="width=device-width, initial-scale=1"
+          >
+
+          <title>
+              iPERL Watermeter
+          </title>
+
+
+          <style>
+
+              * {
+                  box-sizing: border-box;
+              }
+
+              body {
+                  margin: 0;
+                  padding: 24px;
+                  background: #0f172a;
+                  color: #f8fafc;
+                  font-family:
+                      Arial,
+                      Helvetica,
+                      sans-serif;
+              }
+
+              .container {
+                  max-width: 1100px;
+                  margin: auto;
+              }
+
+              h1 {
+                  margin-top: 0;
+                  font-size: 26px;
+              }
+
+              h2 {
+                  margin-top: 0;
+                  font-size: 19px;
+              }
+
+              .card {
+                  background: #1e293b;
+                  border-radius: 16px;
+                  padding: 22px;
+                  margin-bottom: 18px;
+                  box-shadow:
+                      0 5px 20px
+                      rgba(0,0,0,.20);
+              }
+
+              .meter {
+                  font-size: 58px;
+                  font-weight: 700;
+                  letter-spacing: 1px;
+                  margin:
+                      14px
+                      0
+                      8px
+                      0;
+              }
+
+              .raw {
+                  color: #94a3b8;
+                  font-size: 15px;
+                  margin-bottom: 18px;
+              }
+
+              .status {
+                  display: inline-block;
+                  padding: 7px 12px;
+                  border-radius: 20px;
+                  font-weight: bold;
+              }
+
+              .status-ok {
+                  background: #14532d;
+                  color: #86efac;
+              }
+
+              .status-error {
+                  background: #7f1d1d;
+                  color: #fecaca;
+              }
+
+              .mqtt-ok {
+                  color: #86efac;
+                  font-weight: bold;
+              }
+
+              .mqtt-error {
+                  color: #fca5a5;
+                  font-weight: bold;
+              }
+
+              .digits {
+                  display: grid;
+                  grid-template-columns:
+                      repeat(
+                          7,
+                          1fr
+                      );
+                  gap: 10px;
+              }
+
+              .digit {
+                  background: #334155;
+                  border-radius: 12px;
+                  padding: 12px 5px;
+                  text-align: center;
+              }
+
+              .digit-number {
+                  font-size: 36px;
+                  font-weight: bold;
+                  margin: 6px 0;
+              }
+
+              .digit-label {
+                  color: #94a3b8;
+                  font-size: 12px;
+              }
+
+              .digit-mode {
+                  color: #94a3b8;
+                  font-size: 11px;
+              }
+
+              table {
+                  width: 100%;
+                  border-collapse: collapse;
+              }
+
+              td {
+                  padding: 10px 4px;
+                  border-bottom:
+                      1px solid #334155;
+              }
+
+              td:first-child {
+                  color: #94a3b8;
+                  width: 45%;
+              }
+
+              input,
+              select {
+                  width: 100%;
+                  background: #0f172a;
+                  color: #f8fafc;
+                  border: 1px solid #475569;
+                  border-radius: 9px;
+                  padding: 11px 12px;
+                  margin: 6px 0 14px 0;
+                  font-size: 15px;
+              }
+
+              label {
+                  display: block;
+                  color: #cbd5e1;
+                  font-weight: bold;
+                  margin-top: 6px;
+              }
+
+              .hint {
+                  color: #94a3b8;
+                  font-size: 13px;
+                  line-height: 1.5;
+                  margin-bottom: 12px;
+              }
+
+              code {
+                  color: #cbd5e1;
+              }
+
+              button {
+                  border: 0;
+                  background: #2563eb;
+                  color: white;
+                  font-weight: bold;
+                  font-size: 16px;
+                  padding: 13px 22px;
+                  border-radius: 10px;
+                  cursor: pointer;
+              }
+
+              button:hover {
+                  background: #1d4ed8;
+              }
+
+              .preview {
+                  width: 100%;
+                  height: auto;
+                  border-radius: 12px;
+                  display: block;
+              }
+
+              .footer {
+                  text-align: center;
+                  color: #64748b;
+                  font-size: 12px;
+                  padding: 10px;
+              }
+
+              @media (
+                  max-width: 700px
+              ) {
+
+                  body {
+                      padding: 12px;
+                  }
+
+                  .meter {
+                      font-size: 40px;
+                  }
+
+                  .digits {
+                      grid-template-columns:
+                          repeat(
+                              4,
+                              1fr
+                          );
+                  }
+              }
+
+          </style>
+
+
+          <script>
+
+              async function refreshStatus() {
+
+                  try {
+
+                      const response =
+                          await fetch(
+                              "/api/status"
+                          );
+
+                      const data =
+                          await response.json();
+
+
+                      if (
+                          data.m3 !== null
+                      ) {
+
+                          document.getElementById(
+                              "meter"
+                          ).innerText =
+                              Number(
+                                  data.m3
+                              ).toFixed(3)
+                              +
+                              " m³";
+                      }
+
+
+                      document.getElementById(
+                          "raw"
+                      ).innerText =
+                          data.raw || "---";
+
+
+                      document.getElementById(
+                          "time"
+                      ).innerText =
+                          data.time_text || "-";
+
+
+                      document.getElementById(
+                          "duration"
+                      ).innerText =
+                          data.duration !== null
+                          ?
+                          data.duration + " s"
+                          :
+                          "-";
+
+
+                      const mqtt =
+                          document.getElementById(
+                              "mqtt"
+                          );
+
+                      if (data.mqtt) {
+
+                          mqtt.innerText =
+                              "Verbunden";
+
+                          mqtt.className =
+                              "mqtt-ok";
+
+                      } else {
+
+                          mqtt.innerText =
+                              "Getrennt";
+
+                          mqtt.className =
+                              "mqtt-error";
+                      }
+
+
+                  } catch(e) {
+
+                      console.log(e);
+
+                  }
+
+              }
+
+
+              setInterval(
+                  refreshStatus,
+                  5000
+              );
+
+          </script>
+
+      </head>
+
+
+      <body>
+
+          <div class="container">
+
+
+              <div class="card">
+
+                  <h1>
+                      💧 iPERL Wasserzähler
+                  </h1>
+
+
+                  <div
+                      id="meter"
+                      class="meter"
+                  >
+
+                      {% if r.m3 is not none %}
+
+                          {{ "%.3f"|format(r.m3) }} m³
+
+                      {% else %}
+
+                          --- m³
+
+                      {% endif %}
+
+                  </div>
+
+
+                  <div class="raw">
+
+                      Rohwert:
+                      <span id="raw">
+                          {{ r.raw or "---" }}
+                      </span>
+
+                  </div>
+
+
+                  {% if r.ok %}
+
+                      <div class="status status-ok">
+                          ● OCR OK
+                      </div>
+
+                  {% else %}
+
+                      <div class="status status-error">
+                          ● {{ r.reason }}
+                      </div>
+
+                  {% endif %}
+
+
+                  <br><br>
+
+
+                  <form
+                      method="post"
+                      action="/measure"
+                  >
+
+                      <button type="submit">
+                          Jetzt messen
+                      </button>
+
+                  </form>
+
+              </div>
+
+
+              <div class="card">
+
+                  <h2>
+                      Kameraeinstellungen
+                  </h2>
+
+                  <div class="hint">
+                      Du kannst nur die IP eingeben, z.B. <code>192.168.1.50</code>.
+                      Dann wird automatisch <code>/snapshot.jpg</code> verwendet.
+                      Alternativ kannst du eine vollständige Bild-URL angeben.
+                  </div>
+
+                  <form
+                      method="post"
+                      action="/camera-settings"
+                  >
+                      <label for="camera_source">
+                          Kamera-IP oder Snapshot-URL
+                      </label>
+
+                      <input
+                          id="camera_source"
+                          name="camera_source"
+                          type="text"
+                          value="{{ camera_source }}"
+                          placeholder="z.B. 192.168.1.50"
+                      >
+
+                      <label for="rotation">
+                          Bild drehen
+                      </label>
+
+                      <select
+                          id="rotation"
+                          name="rotation"
+                      >
+                          <option value="0" {% if rotation == "0" %}selected{% endif %}>
+                              Nicht drehen
+                          </option>
+                          <option value="90L" {% if rotation == "90L" %}selected{% endif %}>
+                              90° nach links
+                          </option>
+                          <option value="90R" {% if rotation == "90R" %}selected{% endif %}>
+                              90° nach rechts
+                          </option>
+                          <option value="180" {% if rotation == "180" %}selected{% endif %}>
+                              180°
+                          </option>
+                      </select>
+
+                      <button type="submit">
+                          Kameraeinstellungen speichern
+                      </button>
+                  </form>
+
+                  <div class="hint" style="margin-top:14px">
+                      Verwendete URL: <code>{{ camera_url or "noch nicht gesetzt" }}</code><br>
+                      Drehung erfolgt im Docker vor Vorschau und OCR.
+                  </div>
+
+              </div>
+
+
+              <div class="card">
+
+                  <h2>
+                      MQTT & OpenAI
+                  </h2>
+
+                  <div class="hint">
+                      Zugangsdaten werden persistent im Docker-Volume
+                      <code>/data</code> gespeichert. Passwörter und API-Key
+                      werden auf dieser Seite nicht wieder angezeigt.
+                  </div>
+
+                  <form
+                      method="post"
+                      action="/service-settings"
+                  >
+
+                      <h3>
+                          MQTT
+                      </h3>
+
+                      <label for="mqtt_host">
+                          MQTT-IP / Host
+                      </label>
+
+                      <input
+                          id="mqtt_host"
+                          name="mqtt_host"
+                          type="text"
+                          value="{{ mqtt_host }}"
+                          placeholder="z.B. 192.168.1.3"
+                      >
+
+                      <label for="mqtt_port">
+                          MQTT-Port
+                      </label>
+
+                      <input
+                          id="mqtt_port"
+                          name="mqtt_port"
+                          type="number"
+                          min="1"
+                          max="65535"
+                          value="{{ mqtt_port }}"
+                      >
+
+                      <label for="mqtt_username">
+                          MQTT-Benutzername
+                      </label>
+
+                      <input
+                          id="mqtt_username"
+                          name="mqtt_username"
+                          type="text"
+                          value="{{ mqtt_username }}"
+                          autocomplete="username"
+                      >
+
+                      <label for="mqtt_password">
+                          MQTT-Passwort
+                      </label>
+
+                      <input
+                          id="mqtt_password"
+                          name="mqtt_password"
+                          type="password"
+                          value=""
+                          autocomplete="new-password"
+                          placeholder="{% if mqtt_password_set %}gespeichert – leer lassen zum Beibehalten{% else %}noch nicht gesetzt{% endif %}"
+                      >
+
+                      <div class="hint">
+                          {% if mqtt_password_set %}
+                              ✓ MQTT-Passwort ist gespeichert.
+                          {% else %}
+                              Kein MQTT-Passwort gespeichert.
+                          {% endif %}
+                      </div>
+
+
+                      <h3 style="margin-top:24px">
+                          OpenAI-Fallback
+                      </h3>
+
+                      <label
+                          style="display:flex;align-items:center;gap:10px;font-weight:bold;margin:10px 0 16px 0;"
+                      >
+                          <input
+                              name="openai_enabled"
+                              type="checkbox"
+                              value="1"
+                              {% if openai_enabled %}checked{% endif %}
+                              style="width:auto;margin:0;"
+                          >
+                          OpenAI bei lokalen OCR-Fehlern verwenden
+                      </label>
+
+                      <label for="openai_api_key">
+                          OpenAI API-Key
+                      </label>
+
+                      <input
+                          id="openai_api_key"
+                          name="openai_api_key"
+                          type="password"
+                          value=""
+                          autocomplete="new-password"
+                          placeholder="{% if openai_key_set %}gespeichert – leer lassen zum Beibehalten{% else %}sk-...{% endif %}"
+                      >
+
+                      <div class="hint">
+                          {% if openai_key_set %}
+                              ✓ OpenAI API-Key ist gespeichert.
+                          {% else %}
+                              Kein OpenAI API-Key gespeichert.
+                          {% endif %}
+                      </div>
+
+                      <label for="openai_daily_limit">
+                          OpenAI Tageslimit
+                      </label>
+
+                      <input
+                          id="openai_daily_limit"
+                          name="openai_daily_limit"
+                          type="number"
+                          min="1"
+                          max="1000"
+                          step="1"
+                          value="{{ openai_daily_limit }}"
+                      >
+
+                      <div class="hint">
+                          Maximale Anzahl einzelner OpenAI-API-Auswertungen
+                          pro Tag. Ein Fallback benötigt normalerweise 2,
+                          bei Uneinigkeit 3 Auswertungen.
+                      </div>
+
+                      <button type="submit">
+                          MQTT / OpenAI speichern
+                      </button>
+
+                  </form>
+
+                  <div class="hint" style="margin-top:14px">
+                      Nach dem Speichern startet nur der Container kurz neu.
+                      Der Runtime-Cache bleibt erhalten; Pakete werden nicht
+                      erneut installiert.
+                  </div>
+
+              </div>
+
+
+              <div class="card">
+
+                  <h2>
+                      Erkannte Ziffern
+                  </h2>
+
+
+                  <div class="digits">
+
+                      {% for d in r.digits %}
+
+                          <div class="digit">
+
+                              <div class="digit-label">
+                                  Stelle {{ d.position }}
+                              </div>
+
+                              <div class="digit-number">
+                                  {{ d.value }}
+                              </div>
+
+                              <div class="digit-mode">
+                                  {{ d.mode }}
+                              </div>
+
+                          </div>
+
+                      {% endfor %}
+
+                  </div>
+
+              </div>
+
+
+              <div class="card">
+
+                  <h2>
+                      Systemstatus
+                  </h2>
+
+
+                  <table>
+
+                      <tr>
+
+                          <td>
+                              Letzte Messung
+                          </td>
+
+                          <td id="time">
+                              {{ r.time_text }}
+                          </td>
+
+                      </tr>
+
+
+                      <tr>
+
+                          <td>
+                              Messdauer
+                          </td>
+
+                          <td id="duration">
+
+                              {% if r.duration is not none %}
+
+                                  {{ r.duration }} s
+
+                              {% else %}
+
+                                  -
+
+                              {% endif %}
+
+                          </td>
+
+                      </tr>
+
+
+                      <tr>
+
+                          <td>
+                              MQTT
+                          </td>
+
+                          <td>
+
+                              {% if r.mqtt %}
+
+                                  <span
+                                      id="mqtt"
+                                      class="mqtt-ok"
+                                  >
+                                      Verbunden
+                                  </span>
+
+                              {% else %}
+
+                                  <span
+                                      id="mqtt"
+                                      class="mqtt-error"
+                                  >
+                                      Getrennt
+                                  </span>
+
+                              {% endif %}
+
+                          </td>
+
+                      </tr>
+
+
+                      <tr>
+
+                          <td>
+                              MQTT Topic
+                          </td>
+
+                          <td>
+                              {{ mqtt_topic }}
+                          </td>
+
+                      </tr>
+
+
+                      <tr>
+
+                          <td>
+                              Kamera
+                          </td>
+
+                          <td>
+                              {{ camera_url or "nicht konfiguriert" }}
+                          </td>
+
+                      </tr>
+
+
+                      <tr>
+
+                          <td>
+                              Bilddrehung
+                          </td>
+
+                          <td>
+                              {{ rotation }}
+                          </td>
+
+                      </tr>
+
+
+                      <tr>
+
+                          <td>
+                              Messintervall
+                          </td>
+
+                          <td>
+                              {{ interval }} Sekunden
+                          </td>
+
+                      </tr>
+
+
+                      <tr>
+
+                          <td>
+                              Erfolgreiche Messungen
+                          </td>
+
+                          <td>
+                              {{ r.measurements }}
+                          </td>
+
+                      </tr>
+
+
+                      <tr>
+
+                          <td>
+                              Fehler
+                          </td>
+
+                          <td>
+                              {{ r.errors }}
+                          </td>
+
+                      </tr>
+
+
+                      <tr>
+
+                          <td>
+                              Messquelle
+                          </td>
+
+                          <td>
+                              {{ r.source }}
+                          </td>
+
+                      </tr>
+
+
+                      <tr>
+
+                          <td>
+                              OpenAI heute
+                          </td>
+
+                          <td>
+                              {{ r.openai_calls_today }}
+                              / {{ openai_daily_limit }}
+                          </td>
+
+                      </tr>
+
+
+                      <tr>
+
+                          <td>
+                              OpenAI Status
+                          </td>
+
+                          <td>
+                              {{ r.openai_status }}
+                          </td>
+
+                      </tr>
+
+
+                      <tr>
+
+                          <td>
+                              Auto-Kalibrierung
+                          </td>
+
+                          <td>
+                              {{ r.calibration_status }}
+                          </td>
+
+                      </tr>
+
+
+                      <tr>
+
+                          <td>
+                              Gespeicherte Plausibilitäts-Basis
+                          </td>
+
+                          <td>
+                              {% if saved_baseline %}
+                                  {{ saved_baseline }}
+                                  ({{ "%.3f"|format((saved_baseline|int) / 1000.0) }} m³)
+                              {% else %}
+                                  keine
+                              {% endif %}
+                          </td>
+
+                      </tr>
+
+                  </table>
+
+                  <br>
+
+                  <form
+                      method="post"
+                      action="/set-baseline"
+                      onsubmit="return confirm('Diesen Zählerstand wirklich als neue Plausibilitäts-Basis setzen?');"
+                      style="margin-bottom:18px;"
+                  >
+                      <label for="baseline_raw">
+                          Echten aktuellen Basis-Zählerstand setzen
+                      </label>
+
+                      <input
+                          id="baseline_raw"
+                          name="baseline_raw"
+                          type="text"
+                          inputmode="numeric"
+                          pattern="[0-9]{9}"
+                          minlength="9"
+                          maxlength="9"
+                          value="{{ saved_baseline if saved_baseline else '' }}"
+                          placeholder="001316391"
+                          required
+                      >
+
+                      <p style="color:#94a3b8;font-size:13px;">
+                          Genau 9 Ziffern. Für deinen aktuellen Stand:
+                          <strong>001316391</strong>
+                      </p>
+
+                      <button type="submit">
+                          Basis-Zählerstand setzen
+                      </button>
+                  </form>
+
+                  <form
+                      method="post"
+                      action="/reset-baseline"
+                      onsubmit="return confirm('Gespeicherten Zählerstand wirklich zurücksetzen? Die nächste gültige OCR-Messung wird dann als neue Basis übernommen.');"
+                  >
+                      <button type="submit">
+                          Plausibilitäts-Basis zurücksetzen
+                      </button>
+                  </form>
+
+                  <p style="color:#94a3b8;font-size:13px;">
+                      Löscht nur den zuletzt gespeicherten Zählerstand.
+                      Kamera-, MQTT- und Rotationseinstellungen bleiben erhalten.
+                  </p>
+
+                  <form
+                      method="post"
+                      action="/reset-calibration"
+                      onsubmit="return confirm('Automatisch gelernte OCR-Position und -Größe wirklich auf Standard zurücksetzen?');"
+                      style="margin-top:18px;"
+                  >
+                      <button type="submit">
+                          OCR-Selbstkalibrierung zurücksetzen
+                      </button>
+                  </form>
+
+                  <p style="color:#94a3b8;font-size:13px;">
+                      Setzt nur automatisch gelernte OCR-Boxen zurück.
+                      Zählerstand und Zugangsdaten bleiben erhalten.
+                  </p>
+
+              </div>
+
+
+              <div class="card">
+
+                  <h2>
+                      Kamerabild mit OCR-Bereichen
+                  </h2>
+
+                  <p class="hint">
+                      Rot = deine 9 einstellbaren Ziffernboxen.
+                      Cyan wird automatisch daraus berechnet und muss nicht eingestellt werden.
+                  </p>
+
+                  <p style="margin:14px 0 18px 0;">
+                      <a
+                          href="/ocr-calibration"
+                          style="
+                              display:inline-block;
+                              background:#2563eb;
+                              color:white;
+                              text-decoration:none;
+                              font-weight:bold;
+                              padding:13px 18px;
+                              border-radius:10px;
+                          "
+                      >
+                          ✏️ 9 Ziffernboxen einstellen
+                      </a>
+                  </p>
+
+
+                  {% if r.image %}
+
+                      <img
+                          class="preview"
+                          src="/preview.jpg?t={{ r.timestamp }}"
+                      >
+
+                  {% else %}
+
+                      <p>
+                          Noch kein Bild verfügbar.
+                      </p>
+
+                  {% endif %}
+
+              </div>
+
+
+              <div class="footer">
+
+                  iPERL Optical Watermeter Reader · 9 Stellen
+
+              </div>
+
+
+          </div>
+
+      </body>
+
+      </html>
+      """
+
+
+      # =========================================================
+      # WEB ROUTES
+      # =========================================================
+
+      @app.route("/")
+      def index():
+
+          with lock:
+
+              data = runtime.copy()
+
+          source = get_camera_source()
+          rotation = get_camera_rotation()
+
+          return render_template_string(
+              HTML,
+              r=data,
+              interval=INTERVAL_SECONDS,
+              mqtt_topic=MQTT_TOPIC,
+              camera_source=source,
+              camera_url=normalize_camera_url(source),
+              rotation=rotation,
+              saved_baseline=state.get("last_valid"),
+              openai_daily_limit=OPENAI_DAILY_LIMIT,
+              mqtt_host=MQTT_HOST,
+              mqtt_port=MQTT_PORT,
+              mqtt_username=MQTT_USERNAME,
+              mqtt_password_set=bool(
+                  MQTT_PASSWORD
+              ),
+              openai_enabled=OPENAI_FALLBACK_ENABLED,
+              openai_key_set=bool(
+                  OPENAI_API_KEY
+              )
+          )
+
+
+      @app.route(
+          "/camera-settings",
+          methods=["POST"]
+      )
+      def camera_settings():
+          source = request.form.get(
+              "camera_source",
+              ""
+          ).strip()
+
+          rotation = request.form.get(
+              "rotation",
+              "0"
+          ).strip().upper()
+
+          if rotation not in VALID_ROTATIONS:
+              rotation = "0"
+
+          new_config = {
+              "source": source,
+              "rotation": rotation
+          }
+
+          with lock:
+              camera_config.update(
+                  new_config
+              )
+
+          save_camera_config(
+              new_config
+          )
+
+          print(
+              "Kamera-Konfiguration gespeichert:",
+              normalize_camera_url(source),
+              "| Rotation:",
+              rotation,
+              flush=True
+          )
+
+          return redirect("/")
+
+
+      @app.route(
+          "/service-settings",
+          methods=["POST"]
+      )
+      def service_settings():
+
+          mqtt_host = request.form.get(
+              "mqtt_host",
+              ""
+          ).strip()
+
+          mqtt_username = request.form.get(
+              "mqtt_username",
+              ""
+          ).strip()
+
+          try:
+              mqtt_port = int(
+                  request.form.get(
+                      "mqtt_port",
+                      "1884"
+                  )
+              )
+          except Exception:
+              mqtt_port = 1884
+
+          if (
+              mqtt_port < 1
+              or
+              mqtt_port > 65535
+          ):
+              mqtt_port = 1884
+
+          mqtt_password_new = (
+              request.form.get(
+                  "mqtt_password",
+                  ""
+              )
+          )
+
+          openai_api_key_new = (
+              request.form.get(
+                  "openai_api_key",
+                  ""
+              )
+          ).strip()
+
+          openai_enabled = (
+              request.form.get(
+                  "openai_enabled"
+              )
+              ==
+              "1"
+          )
+
+          try:
+              openai_daily_limit = int(
+                  request.form.get(
+                      "openai_daily_limit",
+                      str(OPENAI_DAILY_LIMIT)
+                  )
+              )
+          except Exception:
+              openai_daily_limit = OPENAI_DAILY_LIMIT
+
+          openai_daily_limit = max(
+              1,
+              min(
+                  openai_daily_limit,
+                  1000
+              )
+          )
+
+          # Leeres Passwort/Key bedeutet:
+          # vorhandenen gespeicherten Wert NICHT überschreiben.
+          mqtt_password = (
+              mqtt_password_new
+              if mqtt_password_new
+              else MQTT_PASSWORD
+          )
+
+          openai_api_key = (
+              openai_api_key_new
+              if openai_api_key_new
+              else OPENAI_API_KEY
+          )
+
+          new_config = {
+              "mqtt_host":
+              mqtt_host,
+
+              "mqtt_port":
+              mqtt_port,
+
+              "mqtt_username":
+              mqtt_username,
+
+              "mqtt_password":
+              mqtt_password,
+
+              "openai_api_key":
+              openai_api_key,
+
+              "openai_enabled":
+              openai_enabled,
+
+              "openai_daily_limit":
+              openai_daily_limit
+          }
+
+          save_system_config(
+              new_config
+          )
+
+          print(
+              "System-Konfiguration gespeichert.",
+              "MQTT:",
+              mqtt_host
+              if mqtt_host
+              else "<nicht gesetzt>",
+              mqtt_port,
+              "| OpenAI:",
+              "aktiv"
+              if openai_enabled
+              else
+              "aus",
+              "| API-Key:",
+              "gesetzt"
+              if openai_api_key
+              else
+              "nicht gesetzt",
+              "| Tageslimit:",
+              openai_daily_limit,
+              flush=True
+          )
+
+          # Keine Secrets loggen.
+          # Neustart verzögert, damit die HTTP-Antwort zuerst rausgeht.
+          def restart_container():
+              time.sleep(1.5)
+              os._exit(0)
+
+          threading.Thread(
+              target=restart_container,
+              daemon=True
+          ).start()
+
+          return """
+          <!doctype html>
+          <html lang="de">
+          <head>
+              <meta charset="utf-8">
+              <meta
+                  name="viewport"
+                  content="width=device-width, initial-scale=1"
+              >
+              <meta
+                  http-equiv="refresh"
+                  content="5;url=/"
+              >
+              <title>Einstellungen gespeichert</title>
+              <style>
+                  body {
+                      background:#0f172a;
+                      color:#f8fafc;
+                      font-family:Arial,Helvetica,sans-serif;
+                      padding:40px;
+                  }
+                  .box {
+                      max-width:650px;
+                      margin:auto;
+                      background:#1e293b;
+                      padding:28px;
+                      border-radius:16px;
+                  }
+              </style>
+          </head>
+          <body>
+              <div class="box">
+                  <h2>Einstellungen gespeichert ✓</h2>
+                  <p>
+                      Der Container startet kurz neu.
+                      Die Seite lädt automatisch wieder.
+                  </p>
+                  <p>
+                      Der Runtime-Cache bleibt erhalten –
+                      es wird nichts neu installiert.
+                  </p>
+              </div>
+          </body>
+          </html>
+          """
+
+
+      @app.route(
+          "/reset-calibration",
+          methods=["POST"]
+      )
+      def reset_calibration():
+
+          state.pop(
+              "prefix_region_override",
+              None
+          )
+          state.pop(
+              "main_region_override",
+              None
+          )
+          state.pop(
+              "calibration_candidate",
+              None
+          )
+          state.pop(
+              "calibration_last_applied",
+              None
+          )
+          state.pop(
+              "local_ocr_regions",
+              None
+          )
+          state.pop(
+              "digit_ocr_regions",
+              None
+          )
+
+          save_state(state)
+
+          with lock:
+              runtime[
+                  "calibration_status"
+              ] = (
+                  "auf Standard zurückgesetzt"
+              )
+
+          print(
+              "OCR-Selbstkalibrierung auf Standard zurückgesetzt.",
+              flush=True
+          )
+
+          return redirect("/")
+
+
+      OCR_CALIBRATION_HTML = """
+      <!doctype html>
+      <html lang="de">
+      <head>
+          <meta charset="utf-8">
+          <meta
+              name="viewport"
+              content="width=device-width, initial-scale=1"
+          >
+          <title>9 OCR-Ziffernboxen einstellen</title>
+          <style>
+              * { box-sizing: border-box; }
+
+              body {
+                  margin: 0;
+                  padding: 18px;
+                  background: #0f172a;
+                  color: #f8fafc;
+                  font-family: Arial, Helvetica, sans-serif;
+              }
+
+              .wrap {
+                  max-width: 1500px;
+                  margin: auto;
+              }
+
+              .card {
+                  background: #1e293b;
+                  border-radius: 16px;
+                  padding: 18px;
+                  margin-bottom: 16px;
+              }
+
+              h1 {
+                  margin-top: 0;
+              }
+
+              .important {
+                  background: #334155;
+                  border-radius: 12px;
+                  padding: 14px;
+                  margin: 12px 0;
+                  line-height: 1.55;
+              }
+
+              .hint {
+                  color: #cbd5e1;
+                  line-height: 1.55;
+              }
+
+              .toolbar {
+                  display: flex;
+                  flex-wrap: wrap;
+                  gap: 9px;
+                  margin: 14px 0;
+              }
+
+              button,
+              .linkbutton {
+                  border: 0;
+                  background: #dc2626;
+                  color: white;
+                  font-weight: bold;
+                  font-size: 15px;
+                  padding: 11px 14px;
+                  border-radius: 10px;
+                  cursor: pointer;
+                  text-decoration: none;
+                  display: inline-block;
+              }
+
+              button.active {
+                  outline: 4px solid white;
+                  background: #ef4444;
+              }
+
+              button.secondary,
+              .linkbutton.secondary {
+                  background: #475569;
+              }
+
+              button.save {
+                  background: #2563eb;
+              }
+
+              #imageScroller {
+                  overflow: auto;
+                  background: #020617;
+                  border-radius: 12px;
+                  padding: 8px;
+              }
+
+              #imageStage {
+                  position: relative;
+                  display: inline-block;
+                  width: 100%;
+                  line-height: 0;
+              }
+
+              #ocrImage {
+                  display: block;
+                  width: 100%;
+                  height: auto;
+                  user-select: none;
+                  -webkit-user-drag: none;
+              }
+
+              #ocrOverlay {
+                  position: absolute;
+                  inset: 0;
+                  width: 100%;
+                  height: 100%;
+                  touch-action: none;
+                  cursor: crosshair;
+                  background: transparent;
+              }
+
+              #status {
+                  min-height: 24px;
+                  font-weight: bold;
+                  margin-top: 10px;
+              }
+
+              .coords {
+                  font-family: monospace;
+                  color: #cbd5e1;
+                  overflow-wrap: anywhere;
+                  line-height: 1.5;
+              }
+          </style>
+      </head>
+      <body>
+      <div class="wrap">
+          <div class="card">
+
+              <h1>✏️ 9 rote Ziffernboxen einstellen</h1>
+
+              <div class="important">
+                  Du stellst nur noch die <b>9 roten Boxen</b> ein.
+                  Jede rote Box umfasst <b>genau eine Ziffer</b>.<br><br>
+
+                  Reihenfolge von links nach rechts:
+                  <b>1 2 3 4 5 6 7 8 9</b>.<br><br>
+
+                  Die <b>cyanfarbenen Bereiche musst du nicht einstellen</b>.
+                  Sie werden automatisch erzeugt:
+                  <b>1–3</b>, <b>4–6</b> und <b>7–9</b>.
+                  Genau diese drei automatisch erzeugten Bereiche verwendet
+                  die schnelle lokale 3+3+3-OCR.
+              </div>
+
+              <div class="hint">
+                  Box auswählen und dann mit gedrückter Maustaste möglichst
+                  eng um die entsprechende Ziffer ziehen. Alle LCD-Segmente
+                  der Ziffer müssen vollständig innerhalb der roten Box liegen.
+              </div>
+
+              <div
+                  id="boxButtons"
+                  class="toolbar"
+              ></div>
+
+              <div id="imageScroller">
+                  <div id="imageStage">
+                      <img
+                          id="ocrImage"
+                          alt="Kamerabild wird geladen..."
+                          draggable="false"
+                      >
+                      <svg
+                          id="ocrOverlay"
+                          xmlns="http://www.w3.org/2000/svg"
+                          preserveAspectRatio="none"
+                      ></svg>
+                  </div>
+              </div>
+
+              <div id="status"></div>
+              <div id="coords" class="coords"></div>
+
+              <div class="toolbar">
+                  <button
+                      class="save"
+                      onclick="saveRegions()"
+                  >
+                      Speichern
+                  </button>
+
+                  <button
+                      class="secondary"
+                      onclick="reloadImage()"
+                  >
+                      Neues Kamerabild laden
+                  </button>
+
+                  <button
+                      class="secondary"
+                      onclick="resetRegions()"
+                  >
+                      Auf Standard zurücksetzen
+                  </button>
+
+                  <button
+                      class="secondary"
+                      onclick="saveAndMeasure()"
+                  >
+                      Speichern & testen
+                  </button>
+
+                  <a
+                      class="linkbutton secondary"
+                      href="/"
+                  >
+                      Zurück
+                  </a>
+              </div>
+
+          </div>
+      </div>
+
+      <script>
+          const image =
+              document.getElementById(
+                  "ocrImage"
+              );
+
+          const overlay =
+              document.getElementById(
+                  "ocrOverlay"
+              );
+
+          const statusEl =
+              document.getElementById(
+                  "status"
+              );
+
+          const coordsEl =
+              document.getElementById(
+                  "coords"
+              );
+
+          const boxButtons =
+              document.getElementById(
+                  "boxButtons"
+              );
+
+          let regions =
+              Array(9).fill(null);
+
+          let active = 0;
+          let drawing = false;
+          let startPoint = null;
+
+          const red =
+              "#ef4444";
+
+          const cyan =
+              "#22d3ee";
+
+
+          function normalizeRegion(
+              region
+          ) {
+              if (!region) {
+                  return null;
+              }
+
+              return [
+                  Math.round(
+                      Math.min(
+                          region[0],
+                          region[2]
+                      )
+                  ),
+                  Math.round(
+                      Math.min(
+                          region[1],
+                          region[3]
+                      )
+                  ),
+                  Math.round(
+                      Math.max(
+                          region[0],
+                          region[2]
+                      )
+                  ),
+                  Math.round(
+                      Math.max(
+                          region[1],
+                          region[3]
+                      )
+                  )
+              ];
+          }
+
+
+          function selectBox(
+              index
+          ) {
+              active = index;
+              buildButtons();
+
+              statusEl.textContent =
+                  "Ziffer "
+                  +
+                  (active + 1)
+                  +
+                  " zeichnen";
+          }
+
+
+          function buildButtons() {
+              boxButtons.innerHTML = "";
+
+              for (
+                  let index = 0;
+                  index < 9;
+                  index++
+              ) {
+                  const button =
+                      document.createElement(
+                          "button"
+                      );
+
+                  button.textContent =
+                      "Ziffer "
+                      +
+                      (index + 1);
+
+                  if (
+                      index === active
+                  ) {
+                      button.classList.add(
+                          "active"
+                      );
+                  }
+
+                  button.onclick =
+                      () => selectBox(
+                          index
+                      );
+
+                  boxButtons.appendChild(
+                      button
+                  );
+              }
+          }
+
+
+          function svgEl(
+              name,
+              attrs
+          ) {
+              const el =
+                  document.createElementNS(
+                      "http://www.w3.org/2000/svg",
+                      name
+                  );
+
+              Object.entries(
+                  attrs
+              ).forEach(
+                  ([key, value]) =>
+                      el.setAttribute(
+                          key,
+                          value
+                      )
+              );
+
+              return el;
+          }
+
+
+          function pointerPosition(
+              event
+          ) {
+              const rect =
+                  overlay.getBoundingClientRect();
+
+              return [
+                  (
+                      event.clientX
+                      -
+                      rect.left
+                  )
+                  *
+                  image.naturalWidth
+                  /
+                  rect.width,
+
+                  (
+                      event.clientY
+                      -
+                      rect.top
+                  )
+                  *
+                  image.naturalHeight
+                  /
+                  rect.height
+              ];
+          }
+
+
+          function automaticGroup(
+              first,
+              last
+          ) {
+              const selected =
+                  regions.slice(
+                      first,
+                      last
+                  ).filter(
+                      region => region
+                  );
+
+              if (
+                  selected.length
+                  !==
+                  last - first
+              ) {
+                  return null;
+              }
+
+              const normalized =
+                  selected.map(
+                      normalizeRegion
+                  );
+
+              return [
+                  Math.min(
+                      ...normalized.map(
+                          r => r[0]
+                      )
+                  ) - 4,
+
+                  Math.min(
+                      ...normalized.map(
+                          r => r[1]
+                      )
+                  ) - 3,
+
+                  Math.max(
+                      ...normalized.map(
+                          r => r[2]
+                      )
+                  ) + 4,
+
+                  Math.max(
+                      ...normalized.map(
+                          r => r[3]
+                      )
+                  ) + 3
+              ];
+          }
+
+
+          function drawRect(
+              region,
+              color,
+              width,
+              label,
+              opacity = 1
+          ) {
+              if (!region) {
+                  return;
+              }
+
+              const r =
+                  normalizeRegion(
+                      region
+                  );
+
+              overlay.appendChild(
+                  svgEl(
+                      "rect",
+                      {
+                          x:
+                          r[0],
+
+                          y:
+                          r[1],
+
+                          width:
+                          r[2] - r[0],
+
+                          height:
+                          r[3] - r[1],
+
+                          fill:
+                          "none",
+
+                          stroke:
+                          color,
+
+                          "stroke-width":
+                          width,
+
+                          "stroke-opacity":
+                          opacity,
+
+                          "vector-effect":
+                          "non-scaling-stroke"
+                      }
+                  )
+              );
+
+              const txt =
+                  svgEl(
+                      "text",
+                      {
+                          x:
+                          r[0] + 5,
+
+                          y:
+                          Math.max(
+                              24,
+                              r[1] - 6
+                          ),
+
+                          fill:
+                          color,
+
+                          "font-size":
+                          23,
+
+                          "font-family":
+                          "Arial",
+
+                          "font-weight":
+                          "bold",
+
+                          stroke:
+                          "#000",
+
+                          "stroke-width":
+                          1.5,
+
+                          "paint-order":
+                          "stroke",
+
+                          "fill-opacity":
+                          opacity
+                      }
+                  );
+
+              txt.textContent =
+                  label;
+
+              overlay.appendChild(
+                  txt
+              );
+          }
+
+
+          function redraw() {
+              if (
+                  !image.naturalWidth
+                  ||
+                  !image.naturalHeight
+              ) {
+                  return;
+              }
+
+              overlay.setAttribute(
+                  "viewBox",
+                  "0 0 "
+                  +
+                  image.naturalWidth
+                  +
+                  " "
+                  +
+                  image.naturalHeight
+              );
+
+              overlay.innerHTML = "";
+
+              // Cyan nur als automatisch berechnete Hilfe anzeigen.
+              const groups = [
+                  automaticGroup(
+                      0,
+                      3
+                  ),
+                  automaticGroup(
+                      3,
+                      6
+                  ),
+                  automaticGroup(
+                      6,
+                      9
+                  )
+              ];
+
+              groups.forEach(
+                  (
+                      region,
+                      index
+                  ) => {
+                      drawRect(
+                          region,
+                          cyan,
+                          3,
+                          "AUTO "
+                          +
+                          (index + 1),
+                          0.8
+                      );
+                  }
+              );
+
+              // Rot = das Einzige, was wirklich gespeichert/eingestellt wird.
+              regions.forEach(
+                  (
+                      region,
+                      index
+                  ) => {
+                      drawRect(
+                          region,
+                          red,
+                          4,
+                          String(
+                              index + 1
+                          ),
+                          1
+                      );
+                  }
+              );
+
+              coordsEl.textContent =
+                  regions.map(
+                      (
+                          region,
+                          index
+                      ) =>
+                          "Z"
+                          +
+                          (index + 1)
+                          +
+                          ": "
+                          +
+                          (
+                              region
+                              ?
+                              JSON.stringify(
+                                  normalizeRegion(
+                                      region
+                                  )
+                              )
+                              :
+                              "offen"
+                          )
+                  ).join(
+                      " | "
+                  );
+          }
+
+
+          overlay.addEventListener(
+              "pointerdown",
+              event => {
+                  if (
+                      !image.naturalWidth
+                  ) {
+                      return;
+                  }
+
+                  event.preventDefault();
+
+                  drawing = true;
+
+                  startPoint =
+                      pointerPosition(
+                          event
+                      );
+
+                  regions[
+                      active
+                  ] = [
+                      startPoint[0],
+                      startPoint[1],
+                      startPoint[0],
+                      startPoint[1]
+                  ];
+
+                  try {
+                      overlay.setPointerCapture(
+                          event.pointerId
+                      );
+                  } catch(e) {}
+
+                  redraw();
+              }
+          );
+
+
+          overlay.addEventListener(
+              "pointermove",
+              event => {
+                  if (
+                      !drawing
+                  ) {
+                      return;
+                  }
+
+                  event.preventDefault();
+
+                  const p =
+                      pointerPosition(
+                          event
+                      );
+
+                  regions[
+                      active
+                  ][2] = p[0];
+
+                  regions[
+                      active
+                  ][3] = p[1];
+
+                  redraw();
+              }
+          );
+
+
+          overlay.addEventListener(
+              "pointerup",
+              event => {
+                  if (
+                      !drawing
+                  ) {
+                      return;
+                  }
+
+                  drawing = false;
+
+                  event.preventDefault();
+
+                  regions[
+                      active
+                  ] = normalizeRegion(
+                      regions[
+                          active
+                      ]
+                  );
+
+                  const r =
+                      regions[
+                          active
+                      ];
+
+                  if (
+                      (
+                          r[2]
+                          -
+                          r[0]
+                      )
+                      <
+                      12
+                      ||
+                      (
+                          r[3]
+                          -
+                          r[1]
+                      )
+                      <
+                      20
+                  ) {
+                      regions[
+                          active
+                      ] = null;
+
+                      statusEl.textContent =
+                          "Box war zu klein – bitte erneut zeichnen.";
+
+                      redraw();
+
+                      return;
+                  }
+
+                  statusEl.textContent =
+                      "Ziffer "
+                      +
+                      (active + 1)
+                      +
+                      " gesetzt.";
+
+                  if (
+                      active
+                      <
+                      8
+                  ) {
+                      active++;
+                      buildButtons();
+                  }
+
+                  redraw();
+              }
+          );
+
+
+          async function loadRegions() {
+              const response =
+                  await fetch(
+                      "/api/digit-regions",
+                      {
+                          cache:
+                          "no-store"
+                      }
+                  );
+
+              const data =
+                  await response.json();
+
+              if (
+                  data.regions
+              ) {
+                  regions =
+                      data.regions.map(
+                          region =>
+                              region
+                              ?
+                              normalizeRegion(
+                                  region
+                              )
+                              :
+                              null
+                      );
+              }
+
+              redraw();
+          }
+
+
+          function loadCameraImage(
+              fresh = false
+          ) {
+              return new Promise(
+                  (
+                      resolve,
+                      reject
+                  ) => {
+                      image.onload =
+                          () => {
+                              redraw();
+                              resolve();
+                          };
+
+                      image.onerror =
+                          () => reject(
+                              new Error(
+                                  "Bild-Endpunkt nicht erreichbar"
+                              )
+                          );
+
+                      image.src =
+                          "/calibration-image.jpg?fresh="
+                          +
+                          (
+                              fresh
+                              ?
+                              "1"
+                              :
+                              "0"
+                          )
+                          +
+                          "&t="
+                          +
+                          Date.now();
+                  }
+              );
+          }
+
+
+          async function reloadImage() {
+              statusEl.textContent =
+                  "Hole ein neues Kamerabild...";
+
+              try {
+                  await loadCameraImage(
+                      true
+                  );
+
+                  statusEl.textContent =
+                      "✓ Neues gemeinsames Kamerabild: "
+                      +
+                      image.naturalWidth
+                      +
+                      " × "
+                      +
+                      image.naturalHeight
+                      +
+                      " Pixel";
+              } catch(e) {
+                  statusEl.textContent =
+                      "Kamerabild konnte nicht geladen werden: "
+                      +
+                      e.message;
+              }
+          }
+
+
+          async function saveRegions() {
+              const normalized =
+                  regions.map(
+                      normalizeRegion
+                  );
+
+              if (
+                  normalized.some(
+                      region =>
+                          !region
+                  )
+              ) {
+                  statusEl.textContent =
+                      "Bitte zuerst alle 9 roten Ziffernboxen setzen.";
+
+                  return false;
+              }
+
+              statusEl.textContent =
+                  "Speichere 9 rote Boxen...";
+
+              const response =
+                  await fetch(
+                      "/api/digit-regions",
+                      {
+                          method:
+                          "POST",
+
+                          headers: {
+                              "Content-Type":
+                              "application/json"
+                          },
+
+                          body:
+                          JSON.stringify({
+                              regions:
+                              normalized
+                          })
+                      }
+                  );
+
+              const data =
+                  await response.json();
+
+              if (
+                  !response.ok
+                  ||
+                  !data.ok
+              ) {
+                  statusEl.textContent =
+                      "Fehler: "
+                      +
+                      (
+                          data.error
+                          ||
+                          "Speichern fehlgeschlagen"
+                      );
+
+                  return false;
+              }
+
+              regions =
+                  data.regions;
+
+              redraw();
+
+              statusEl.textContent =
+                  "✓ 9 rote Boxen gespeichert. Cyan wurde automatisch daraus berechnet.";
+
+              return true;
+          }
+
+
+          async function saveAndMeasure() {
+              const ok =
+                  await saveRegions();
+
+              if (
+                  !ok
+              ) {
+                  return;
+              }
+
+              statusEl.textContent =
+                  "Gespeichert – lokale Testmessung läuft...";
+
+              try {
+                  await fetch(
+                      "/measure",
+                      {
+                          method:
+                          "POST"
+                      }
+                  );
+
+                  window.location.href =
+                      "/";
+              } catch(e) {
+                  statusEl.textContent =
+                      "Messung konnte nicht gestartet werden.";
+              }
+          }
+
+
+          async function resetRegions() {
+              if (
+                  !confirm(
+                      "Die 9 roten Boxen wirklich auf Standard zurücksetzen?"
+                  )
+              ) {
+                  return;
+              }
+
+              const response =
+                  await fetch(
+                      "/api/digit-regions/reset",
+                      {
+                          method:
+                          "POST"
+                      }
+                  );
+
+              const data =
+                  await response.json();
+
+              regions =
+                  data.regions;
+
+              active = 0;
+
+              buildButtons();
+              redraw();
+
+              statusEl.textContent =
+                  "9 rote Boxen auf Standard zurückgesetzt.";
+          }
+
+
+          async function start() {
+              buildButtons();
+
+              statusEl.textContent =
+                  "Kamerabild wird geladen...";
+
+              try {
+                  await loadCameraImage(
+                      false
+                  );
+
+                  await loadRegions();
+
+                  statusEl.textContent =
+                      "✓ Jetzt nur noch die 9 roten Ziffernboxen einstellen.";
+              } catch(e) {
+                  statusEl.textContent =
+                      "Kamerabild konnte nicht geladen werden: "
+                      +
+                      e.message;
+              }
+          }
+
+
+          window.addEventListener(
+              "resize",
+              redraw
+          );
+
+          start();
+      </script>
+
+      </body>
+      </html>
+      """
+
+
+      @app.route(
+          "/ocr-calibration"
+      )
+      def ocr_calibration():
+          return OCR_CALIBRATION_HTML
+
+
+      @app.route(
+          "/calibration-image.jpg"
+      )
+      def calibration_image():
+          """
+          Editor und Hauptansicht teilen sich einen einzigen RAW-Frame.
+          Nur bei ?fresh=1 wird bewusst ein neues Kamerabild geholt.
+          """
+          force_fresh = (
+              request.args.get(
+                  "fresh",
+                  "0"
+              )
+              ==
+              "1"
+          )
+
+          if not force_fresh:
+              with lock:
+                  cached = runtime.get(
+                      "raw_image"
+                  )
+
+              if cached:
+                  return Response(
+                      cached,
+                      mimetype="image/jpeg",
+                      headers={
+                          "Cache-Control":
+                          "no-store, no-cache, must-revalidate"
+                      }
+                  )
+
+          try:
+              image = get_image()
+
+              buffer = io.BytesIO()
+              image.save(
+                  buffer,
+                  format="JPEG",
+                  quality=95
+              )
+              data = buffer.getvalue()
+
+              with lock:
+                  runtime["raw_image"] = data
+                  runtime["timestamp"] = int(
+                      time.time()
+                  )
+
+              print(
+                  "Kalibrierbild aktualisiert:",
+                  image.width,
+                  "x",
+                  image.height,
+                  "Pixel",
+                  flush=True
+              )
+
+              return Response(
+                  data,
+                  mimetype="image/jpeg",
+                  headers={
+                      "Cache-Control":
+                      "no-store, no-cache, must-revalidate"
+                  }
+              )
+
+          except Exception as e:
+              return (
+                  "Kamerabild konnte nicht geladen werden: "
+                  +
+                  str(e),
+                  503
+              )
+
+
+      @app.route(
+          "/api/ocr-regions",
+          methods=["GET", "POST"]
+      )
+      def api_ocr_regions():
+          regions = get_local_ocr_regions()
+
+          if request.method == "POST":
+              return jsonify({
+                  "ok": False,
+                  "error":
+                  "Die Cyan-Boxen werden in V7 automatisch aus den 9 roten Ziffernboxen berechnet."
+              }), 409
+
+          return jsonify({
+              "ok": True,
+              "regions": [
+                  list(region)
+                  for region in regions
+              ],
+              "manual": False,
+              "derived_from_red": True
+          })
+
+
+      @app.route(
+          "/api/digit-regions",
+          methods=["GET", "POST"]
+      )
+      def api_digit_regions():
+          if request.method == "GET":
+              regions = get_fallback_regions()
+
+              return jsonify({
+                  "ok": True,
+                  "regions": [
+                      list(region)
+                      for region in regions
+                  ],
+                  "manual":
+                  normalize_digit_regions(
+                      state.get(
+                          "digit_ocr_regions"
+                      )
+                  )
+                  is not None
+              })
+
+          payload = (
+              request.get_json(
+                  silent=True
+              )
+              or
+              {}
+          )
+
+          regions = normalize_digit_regions(
+              payload.get(
+                  "regions"
+              )
+          )
+
+          if regions is None:
+              return jsonify({
+                  "ok": False,
+                  "error":
+                  "Es müssen genau neun gültige Einzelziffer-Boxen gespeichert werden."
+              }), 400
+
+          try:
+              with lock:
+                  cached_raw = runtime.get(
+                      "raw_image"
+                  )
+
+              if cached_raw:
+                  check_image = Image.open(
+                      io.BytesIO(
+                          cached_raw
+                      )
+                  )
+                  image_width = check_image.width
+                  image_height = check_image.height
+              else:
+                  image_width = None
+                  image_height = None
+
+          except Exception:
+              image_width = None
+              image_height = None
+
+          cleaned = []
+
+          for region in regions:
+              x1, y1, x2, y2 = region
+
+              if (
+                  image_width is not None
+                  and
+                  image_height is not None
+              ):
+                  x1 = max(
+                      0,
+                      min(
+                          x1,
+                          image_width - 2
+                      )
+                  )
+                  y1 = max(
+                      0,
+                      min(
+                          y1,
+                          image_height - 2
+                      )
+                  )
+                  x2 = max(
+                      x1 + 1,
+                      min(
+                          x2,
+                          image_width
+                      )
+                  )
+                  y2 = max(
+                      y1 + 1,
+                      min(
+                          y2,
+                          image_height
+                      )
+                  )
+
+              cleaned.append(
+                  (x1, y1, x2, y2)
+              )
+
+          cleaned = normalize_digit_regions(
+              [
+                  list(region)
+                  for region in cleaned
+              ]
+          )
+
+          if cleaned is None:
+              return jsonify({
+                  "ok": False,
+                  "error":
+                  "Mindestens eine rote Box ist zu klein oder ungültig."
+              }), 400
+
+          state["digit_ocr_regions"] = [
+              list(region)
+              for region in cleaned
+          ]
+
+          # Cyan-Bloecke werden ab jetzt ausschliesslich aus Rot berechnet.
+          state.pop(
+              "local_ocr_regions",
+              None
+          )
+
+          derived_groups = get_local_ocr_regions()
+
+          sync_parent_regions_from_local(
+              derived_groups
+          )
+
+          state[
+              "manual_digit_calibration_saved"
+          ] = int(
+              time.time()
+          )
+
+          save_state(state)
+
+          with lock:
+              runtime[
+                  "calibration_status"
+              ] = (
+                  "9 rote Einzelziffer-Boxen manuell gesetzt"
+              )
+
+          print(
+              "MANUELLE ROTE OCR-BOXEN gespeichert:",
+              state["digit_ocr_regions"],
+              flush=True
+          )
+
+          return jsonify({
+              "ok": True,
+              "regions":
+              state["digit_ocr_regions"]
+          })
+
+
+      @app.route(
+          "/api/digit-regions/reset",
+          methods=["POST"]
+      )
+      def api_digit_regions_reset():
+          state.pop(
+              "digit_ocr_regions",
+              None
+          )
+          state.pop(
+              "manual_digit_calibration_saved",
+              None
+          )
+          state.pop(
+              "local_ocr_regions",
+              None
+          )
+          state.pop(
+              "prefix_region_override",
+              None
+          )
+          state.pop(
+              "main_region_override",
+              None
+          )
+          state.pop(
+              "calibration_candidate",
+              None
+          )
+
+          save_state(state)
+
+          with lock:
+              runtime[
+                  "calibration_status"
+              ] = (
+                  "Rote Einzelziffer-Boxen auf Standard zurückgesetzt"
+              )
+
+          regions = get_fallback_regions()
+
+          return jsonify({
+              "ok": True,
+              "regions": [
+                  list(region)
+                  for region in regions
+              ]
+          })
+
+
+      @app.route(
+          "/api/ocr-regions/reset",
+          methods=["POST"]
+      )
+      def api_ocr_regions_reset():
+          state.pop(
+              "local_ocr_regions",
+              None
+          )
+          state.pop(
+              "prefix_region_override",
+              None
+          )
+          state.pop(
+              "main_region_override",
+              None
+          )
+          state.pop(
+              "calibration_candidate",
+              None
+          )
+          state.pop(
+              "calibration_last_applied",
+              None
+          )
+          state.pop(
+              "manual_calibration_saved",
+              None
+          )
+          state.pop(
+              "digit_ocr_regions",
+              None
+          )
+          state.pop(
+              "manual_digit_calibration_saved",
+              None
+          )
+
+          save_state(state)
+
+          with lock:
+              runtime["calibration_status"] = (
+                  "OCR-Boxen auf Standard zurückgesetzt"
+              )
+
+          regions = get_local_ocr_regions()
+
+          return jsonify({
+              "ok": True,
+              "regions": [
+                  list(region)
+                  for region in regions
+              ]
+          })
+
+
+      @app.route(
+          "/preview.jpg"
+      )
+      def preview():
+          """
+          Hauptansicht und Editor verwenden jetzt EXAKT dasselbe RAW-Bild.
+          Die OCR-Boxen werden bei jedem Aufruf frisch darüber gezeichnet.
+          Dadurch sind nach dem Speichern keine alten/verschobenen Boxen
+          mehr im bereits gerenderten Vorschaubild eingebrannt.
+          """
+          with lock:
+              raw_data = runtime.get(
+                  "raw_image"
+              )
+              digit_details = list(
+                  runtime.get(
+                      "digits",
+                      []
+                  )
+                  or
+                  []
+              )
+              fallback_preview = runtime.get(
+                  "image"
+              )
+
+          if raw_data:
+              try:
+                  raw_image = Image.open(
+                      io.BytesIO(
+                          raw_data
+                      )
+                  ).convert("RGB")
+
+                  image_data = make_preview(
+                      raw_image,
+                      digit_details
+                  )
+
+                  return Response(
+                      image_data,
+                      mimetype="image/jpeg",
+                      headers={
+                          "Cache-Control":
+                          "no-store, no-cache, must-revalidate"
+                      }
+                  )
+
+              except Exception as e:
+                  print(
+                      "Dynamische Preview fehlgeschlagen:",
+                      e,
+                      flush=True
+                  )
+
+          if fallback_preview is None:
+              return (
+                  "Noch kein Bild vorhanden",
+                  404
+              )
+
+          return Response(
+              fallback_preview,
+              mimetype="image/jpeg",
+              headers={
+                  "Cache-Control":
+                  "no-store, no-cache, must-revalidate"
+              }
+          )
+
+
+      @app.route(
+          "/api/status"
+      )
+      def api_status():
+
+          with lock:
+
+              data = {
+                  key: value
+                  for key, value
+                  in runtime.items()
+                  if key not in (
+                      "image",
+                      "raw_image"
+                  )
+              }
+
+          source = get_camera_source()
+          data["camera_source"] = source
+          data["camera_url"] = normalize_camera_url(source)
+          data["rotation"] = get_camera_rotation()
+          data["mqtt_host"] = MQTT_HOST
+          data["mqtt_port"] = MQTT_PORT
+          data["openai_enabled"] = (
+              OPENAI_FALLBACK_ENABLED
+          )
+          data["openai_key_set"] = bool(
+              OPENAI_API_KEY
+          )
+
+          data["openai_daily_limit"] = (
+              OPENAI_DAILY_LIMIT
+          )
+
+          data["ocr_regions"] = [
+              list(region)
+              for region in get_local_ocr_regions()
+          ]
+
+          data["ocr_regions_manual"] = False
+          data["ocr_regions_derived_from_red"] = True
+
+          data["digit_regions"] = [
+              list(region)
+              for region in get_fallback_regions()
+          ]
+
+          data["digit_regions_manual"] = (
+              normalize_digit_regions(
+                  state.get(
+                      "digit_ocr_regions"
+                  )
+              )
+              is not None
+          )
+
+          return jsonify(
+              data
+          )
+
+
+      @app.route(
+          "/set-baseline",
+          methods=["POST"]
+      )
+      def set_baseline():
+          value = (
+              request.form.get(
+                  "baseline_raw",
+                  ""
+              )
+              or
+              ""
+          ).strip()
+
+          if (
+              len(value) != EXPECTED_DIGITS
+              or
+              not value.isdigit()
+          ):
+              with lock:
+                  runtime["reason"] = (
+                      "Basiswert ungültig: genau 9 Ziffern erforderlich"
+                  )
+
+              print(
+                  "BASISWERT NICHT GEÄNDERT:",
+                  value,
+                  "| genau 9 Ziffern erforderlich",
+                  flush=True
+              )
+
+              return redirect("/")
+
+          previous = state.get(
+              "last_valid"
+          )
+
+          state["last_valid"] = value
+          state["last_timestamp"] = int(
+              time.time()
+          )
+
+          state.pop(
+              "pending_forward",
+              None
+          )
+
+          # Ein manuell gesetzter 9-stelliger Wert ist die neue Wahrheit.
+          # Alte Format-Migrationsmarker werden entfernt.
+          state.pop(
+              "format_migration_done",
+              None
+          )
+
+          save_state(state)
+
+          with lock:
+              runtime["raw"] = value
+              runtime["m3"] = (
+                  int(value) /
+                  1000.0
+              )
+              runtime["ok"] = True
+              runtime["reason"] = (
+                  "Basis-Zählerstand manuell gesetzt"
+              )
+              runtime["source"] = (
+                  "manuelle Basis"
+              )
+
+          print(
+              "BASIS-ZÄHLERSTAND GESETZT:",
+              value,
+              "| vorher:",
+              previous,
+              flush=True
+          )
+
+          return redirect("/")
+
+
+      @app.route(
+          "/reset-baseline",
+          methods=["POST"]
+      )
+      def reset_baseline():
+
+          removed = state.pop(
+              "last_valid",
+              None
+          )
+
+          state.pop(
+              "last_timestamp",
+              None
+          )
+
+          state.pop(
+              "pending_forward",
+              None
+          )
+
+          save_state(
+              state
+          )
+
+          print(
+              "Plausibilitaets-Basis zurueckgesetzt.",
+              "Alter Wert:",
+              removed,
+              flush=True
+          )
+
+          return redirect(
+              "/"
+          )
+
+
+      @app.route(
+          "/measure",
+          methods=["POST"]
+      )
+      def manual_measure():
+
+          perform_measurement()
+
+          return redirect(
+              "/"
+          )
+
+
+      # =========================================================
+      # START
+      # =========================================================
+
+      print("")
+      print(
+          "========================================",
+          flush=True
+      )
+
+      print(
+          "iPERL WATERMETER - V7.5.5 FORWARD GUARD + HARDENED LAN + TERRA",
+          flush=True
+      )
+
+      print(
+          "Web: 0.0.0.0:5001",
+          flush=True
+      )
+
+      print(
+          "Bildquelle:",
+          normalize_camera_url(
+              get_camera_source()
+          ) or "noch nicht konfiguriert",
+          flush=True
+      )
+
+      print(
+          "Bilddrehung:",
+          get_camera_rotation(),
+          flush=True
+      )
+
+      print(
+          "Intervall:",
+          INTERVAL_SECONDS,
+          "Sekunden",
+          flush=True
+      )
+
+      print(
+          "Zeitzone:",
+          os.getenv("TZ", "nicht gesetzt"),
+          "| lokale Zeit:",
+          datetime.now().strftime("%d.%m.%Y %H:%M:%S"),
+          flush=True
+      )
+
+      print(
+          "MQTT:",
+          MQTT_HOST,
+          MQTT_PORT,
+          flush=True
+      )
+
+      print(
+          "OpenAI-Fallback:",
+          "aktiv"
+          if openai_configured()
+          else
+          "nicht konfiguriert",
+          "| Modell:",
+          OPENAI_MODEL,
+          "| Limit:",
+          OPENAI_DAILY_LIMIT,
+          "pro Tag",
+          flush=True
+      )
+
+      print(
+          "========================================",
+          flush=True
+      )
+
+      print("")
+
+
+      connect_mqtt()
+
+
+      threading.Thread(
+          target=measurement_loop,
+          daemon=True
+      ).start()
+
+
+      app.run(
+          host="0.0.0.0",
+          port=5001,
+          threaded=True,
+          use_reloader=False
+      )
